@@ -86,8 +86,18 @@ case "$sub" in
     echo "Added stdio MCP server $name to user config"
     ;;
   get)
+    if [ -n "${FAKE_CLAUDE_GET_RC:-}" ]; then
+      if [ "${FAKE_CLAUDE_GET_ERR:-}" = corrupt ]; then
+        echo "Claude configuration file at $CLAUDE_CONFIG_DIR/.claude.json is corrupted: JSON Parse error: Expected '}'" >&2
+      fi
+      exit "$FAKE_CLAUDE_GET_RC"
+    fi
     line="$(grep "^$1 " "$st" 2>/dev/null)" || { echo "No MCP server named \"$1\"" >&2; exit 1; }
     echo "$1: $line"
+    if [ "${FAKE_CLAUDE_UNTRUSTED:-0}" = 1 ]; then
+      echo "  Scope: User config (available in all your projects)"
+      echo "  Status: - Not checked (folder not trusted; run \`claude\` here)"
+    fi
     ;;
   remove)
     [ "$1" = --scope ] && shift 2
@@ -127,8 +137,20 @@ case "$sub" in
     echo "Added global MCP server '$name'."
     ;;
   get)
+    if [ "${FAKE_CODEX_GET_ERR:-}" = toml ]; then
+      printf 'Error: failed to load bootstrap configuration\n\nCaused by:\n    0: %s:1:1: TOML parse error\n' "$cfg" >&2
+      exit 1
+    fi
     grep -q "^\[mcp_servers.$1\]$" "$cfg" 2>/dev/null || { echo "Error: No MCP server named '$1' found." >&2; exit 1; }
     echo "$1"
+    awk -v h="[mcp_servers.$1]" '
+      $0 == h { in_blk = 1; next }
+      /^\[/ { in_blk = 0 }
+      in_blk && /^tool_timeout_sec[[:space:]]*=/ {
+        sub(/^tool_timeout_sec[[:space:]]*=[[:space:]]*/, "")
+        print "  tool_timeout_sec: " $0
+      }
+    ' "$cfg"
     ;;
   remove)
     awk -v h="[mcp_servers.$1]" '/^\[/{skip = ($0 == h)} !skip' "$cfg" > "$cfg.tmp" && mv "$cfg.tmp" "$cfg"
@@ -229,7 +251,7 @@ SH
   export HOME="$H" XDG_CONFIG_HOME="$H/.config" XDG_DATA_HOME="$H/.local/share" \
     CODEX_HOME="$H/.codex" CLAUDE_CONFIG_DIR="$H/.claude" GOVBR_MCP_HOME="$ROOT" \
     FAKE_LOG="$LOG" FAKE_REAL_HOME="$H" FAKE_DIST="$DIST"
-  unset FAKE_REHEARSE_FAIL FAKE_GH_AUTH
+  unset FAKE_REHEARSE_FAIL FAKE_GH_AUTH FAKE_CLAUDE_GET_RC FAKE_CLAUDE_GET_ERR FAKE_CLAUDE_UNTRUSTED FAKE_CODEX_GET_ERR
   PATH="$T/bin:$BASE_PATH"
   export PATH
 }
@@ -645,11 +667,41 @@ case_client_print() {
   expect_out "\"args\":[\"--pick-cnis\"]"
   rm -f -- "$T/bin/browse"
   run client print --browse
-  expect_rc 1
-  expect_out "precisam do navegador"
+  expect_rc 0
+  expect_out "\"args\":[\"--browse\"]"
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -I -c 'import json, sys; d = json.loads(sys.stdin.read()); assert d["mcpServers"]["govbr"]["args"] == ["--browse"]' <<< "$OUT" || fail "client print --browse não produziu JSON puro válido: $OUT"
+  fi
+  run client print --automate-cnis
+  expect_rc 0
+  expect_out "\"args\":[\"--automate-cnis\"]"
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -I -c 'import json, sys; d = json.loads(sys.stdin.read()); assert d["mcpServers"]["govbr"]["args"] == ["--automate-cnis"]' <<< "$OUT" || fail "client print --automate-cnis não produziu JSON puro válido: $OUT"
+  fi
   expect_no_log "claude"
   expect_no_log "codex"
   expect_no_file "$H/.claude/servers.txt"
+  expect_no_file "$H/.codex/config.toml"
+  end
+}
+
+case_client_dry_run_missing_browse() {
+  begin "client --dry-run sem browse no PATH avisa e sai com 0 sem chamar cliente"
+  new_env
+  install_ver 1.0.0-rc.4 rc4 Y
+  rm -f -- "$T/bin/browse"
+  run client claude --dry-run --automate-cnis
+  expect_rc 0
+  expect_out "Aviso:"
+  expect_out "browse"
+  expect_no_log "claude "
+  expect_no_file "$H/.claude/servers.txt"
+  run client codex --dry-run --browse
+  expect_rc 0
+  expect_out "Aviso:"
+  expect_out "browse"
+  expect_no_log "codex "
+  expect_no_file "$H/.codex/config.toml"
   end
 }
 
@@ -676,8 +728,14 @@ case_client_browse_missing() {
   expect_out "precisam do navegador 'browse' no PATH"
   run client claude --automate-cnis
   expect_rc 1
+  run client codex --browse
+  expect_rc 1
+  expect_out "precisam do navegador 'browse' no PATH"
+  run client codex --automate-cnis
+  expect_rc 1
   expect_no_log "mcp add"
   expect_no_file "$H/.claude/servers.txt"
+  expect_no_file "$H/.codex/config.toml"
   end
 }
 
@@ -1047,6 +1105,402 @@ case_rc3_vs_rc4_usage_detection() {
   end
 }
 
+# Instala shims sensíveis a job control de TTY para testar regressão sob PTY controlador real.
+make_tty_sensitive_shims() {
+  cat > "$T/bin/claude" <<'PY'
+#!/usr/bin/env python3
+import os, sys, termios
+
+def check_tty():
+    if os.isatty(0):
+        # Força operação real de TTY se stdin fosse um TTY (unfixed pararia com SIGTTIN/SIGTTOU).
+        attrs = termios.tcgetattr(0)
+        termios.tcsetattr(0, termios.TCSANOW, attrs)
+        sys.stderr.write("erro: stdin não deveria ser um TTY\n")
+        sys.exit(90)
+    for fd in (1, 2):
+        if os.isatty(fd):
+            # Verifica grupo de foreground real e executa tcsetattr no TTY controlador.
+            if os.tcgetpgrp(fd) != os.getpgrp():
+                sys.stderr.write("erro: processo em background no TTY\n")
+                sys.exit(91)
+            attrs = termios.tcgetattr(fd)
+            termios.tcsetattr(fd, termios.TCSANOW, attrs)
+
+check_tty()
+with open(os.environ["FAKE_LOG"], "a") as lf:
+    lf.write(f"claude-tty CLAUDE_CONFIG_DIR={os.environ['CLAUDE_CONFIG_DIR']} :: {' '.join(sys.argv[1:])}\n")
+
+st = os.path.join(os.environ["CLAUDE_CONFIG_DIR"], "servers.txt")
+args = sys.argv[1:]
+if len(args) < 2 or args[0] != "mcp":
+    sys.exit(64)
+sub, rest = args[1], args[2:]
+if sub == "add":
+    if len(rest) >= 2 and rest[0] == "--scope":
+        rest = rest[2:]
+    name = rest[0]
+    rest = rest[1:]
+    if rest and rest[0] == "--":
+        rest = rest[1:]
+    with open(st, "a") as f:
+        f.write(f"{name} {' '.join(rest)}\n")
+    print(f"Added stdio MCP server {name} to user config")
+elif sub == "get":
+    name = rest[0]
+    lines = open(st).read().splitlines() if os.path.exists(st) else []
+    found = [ln for ln in lines if ln.startswith(name + " ")]
+    if not found:
+        sys.stderr.write(f'No MCP server named "{name}"\n')
+        sys.exit(1)
+    print(f"{name}: {found[0]}")
+elif sub == "remove":
+    if len(rest) >= 2 and rest[0] == "--scope":
+        rest = rest[2:]
+    name = rest[0]
+    lines = open(st).read().splitlines() if os.path.exists(st) else []
+    with open(st, "w") as f:
+        for ln in lines:
+            if not ln.startswith(name + " "):
+                f.write(ln + "\n")
+    print(f"Removed MCP server {name} from user config")
+else:
+    sys.exit(64)
+PY
+  chmod 755 "$T/bin/claude"
+
+  cat > "$T/bin/codex" <<'PY'
+#!/usr/bin/env python3
+import os, sys, termios
+
+if os.isatty(0):
+    attrs = termios.tcgetattr(0)
+    termios.tcsetattr(0, termios.TCSANOW, attrs)
+    sys.stderr.write("erro: stdin não deveria ser um TTY\n")
+    sys.exit(90)
+for fd in (1, 2):
+    if os.isatty(fd):
+        if os.tcgetpgrp(fd) != os.getpgrp():
+            sys.stderr.write("erro: processo em background no TTY\n")
+            sys.exit(91)
+        attrs = termios.tcgetattr(fd)
+        termios.tcsetattr(fd, termios.TCSANOW, attrs)
+
+with open(os.environ["FAKE_LOG"], "a") as lf:
+    lf.write(f"codex-tty CODEX_HOME={os.environ['CODEX_HOME']} :: {' '.join(sys.argv[1:])}\n")
+
+cfg = os.path.join(os.environ["CODEX_HOME"], "config.toml")
+args = sys.argv[1:]
+if len(args) < 2 or args[0] != "mcp":
+    sys.exit(64)
+sub, rest = args[1], args[2:]
+if sub == "add":
+    name = rest[0]
+    rest = rest[1:]
+    if rest and rest[0] == "--":
+        rest = rest[1:]
+    cmd, cmd_args = rest[0], rest[1:]
+    args_str = ", ".join(f'"{a}"' for a in cmd_args)
+    with open(cfg, "a") as f:
+        f.write(f'\n[mcp_servers.{name}]\ncommand = "{cmd}"\nargs = [{args_str}]\n')
+    print(f"Added global MCP server '{name}'.")
+elif sub == "get":
+    name = rest[0]
+    txt = open(cfg).read() if os.path.exists(cfg) else ""
+    if f"[mcp_servers.{name}]\n" not in txt:
+        sys.stderr.write(f"Error: No MCP server named '{name}' found.\n")
+        sys.exit(1)
+    print(name)
+elif sub == "remove":
+    name = rest[0]
+    lines = open(cfg).read().splitlines() if os.path.exists(cfg) else []
+    out_lines, skip = [], False
+    for ln in lines:
+        if ln.startswith("["):
+            skip = (ln == f"[mcp_servers.{name}]")
+        if not skip:
+            out_lines.append(ln)
+    with open(cfg, "w") as f:
+        f.write("\n".join(out_lines) + ("\n" if out_lines else ""))
+    print(f"Removed global MCP server '{name}'.")
+else:
+    sys.exit(64)
+PY
+  chmod 755 "$T/bin/codex"
+}
+
+case_client_controlling_pty() {
+  begin "client claude, claude --replace e codex sob PTY controlador real não sofrem SIGTTIN/SIGTTOU"
+  new_env
+  install_ver 1.0.0-rc.4 rc4 PTY
+  make_tty_sensitive_shims
+  local py_out
+  py_out="$(python3 -I - "$INSTALL" <<'PY' 2>&1
+import fcntl, os, pty, select, signal, subprocess, sys, termios, time
+
+install_sh = sys.argv[1]
+
+def run_pty(args):
+    master, slave = pty.openpty()
+    def setup():
+        os.setsid()
+        fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+    p = subprocess.Popen(
+        [install_sh] + args,
+        stdin=slave, stdout=slave, stderr=slave,
+        preexec_fn=setup, close_fds=True,
+    )
+    os.close(slave)
+    chunks = []
+    t0 = time.time()
+    while True:
+        rl, _, _ = select.select([master], [], [], 0.2)
+        if rl:
+            try:
+                d = os.read(master, 4096)
+                if not d:
+                    break
+                chunks.append(d.decode("utf-8", errors="replace"))
+            except OSError:
+                break
+        elif p.poll() is not None:
+            break
+        if time.time() - t0 > 15:
+            os.killpg(p.pid, signal.SIGKILL)
+            p.wait()
+            sys.stderr.write(f"TIMEOUT em {args}\n")
+            sys.exit(124)
+    rc = p.wait(timeout=5)
+    os.close(master)
+    return rc, "".join(chunks)
+
+for args in (
+    ["client", "claude"],
+    ["client", "claude", "--replace", "--pick-cnis"],
+    ["client", "codex"],
+):
+    rc, out = run_pty(args)
+    if rc != 0:
+        sys.stderr.write(f"FALHA em {args}: rc={rc}\n{out}\n")
+        sys.exit(1)
+    print(f"OK {args}: rc={rc}")
+PY
+)"
+  RC=$?
+  OUT="$py_out"
+  expect_rc 0
+  if [ "$(cat "$H/.claude/servers.txt" 2>/dev/null)" != "govbr $ROOT/current/govbr-mcp --pick-cnis" ]; then
+    fail "config claude incorreta após PTY: $(cat "$H/.claude/servers.txt" 2>/dev/null)"
+  fi
+  grep -q -F "[mcp_servers.govbr]" "$H/.codex/config.toml" || fail "config codex ausente após PTY"
+  end
+}
+
+case_client_open_pipe_and_closed_stdin() {
+  begin "client claude e codex isolam stdin em pipe aberto e em stdin fechado (<&-)"
+  new_env
+  install_ver 1.0.0-rc.4 rc4 STDIN
+  cat > "$T/bin/claude" <<'PY'
+#!/usr/bin/env python3
+import os, sys
+try:
+    os.fstat(0)
+except OSError:
+    sys.stderr.write("erro: fd 0 inválido\n")
+    sys.exit(92)
+if os.isatty(0):
+    sys.stderr.write("erro: fd 0 é TTY\n")
+    sys.exit(90)
+if sys.stdin.read() != "":
+    sys.stderr.write("erro: stdin não estava em EOF\n")
+    sys.exit(93)
+st = os.path.join(os.environ["CLAUDE_CONFIG_DIR"], "servers.txt")
+args = sys.argv[1:]
+sub, rest = args[1], args[2:]
+if sub == "add":
+    if len(rest) >= 2 and rest[0] == "--scope": rest = rest[2:]
+    name = rest[0]; rest = rest[1:]
+    if rest and rest[0] == "--": rest = rest[1:]
+    with open(st, "a") as f: f.write(f"{name} {' '.join(rest)}\n")
+elif sub == "get":
+    name = rest[0]
+    lines = open(st).read().splitlines() if os.path.exists(st) else []
+    if not any(ln.startswith(name + " ") for ln in lines):
+        sys.stderr.write(f'No MCP server named "{name}"\n')
+        sys.exit(1)
+    print(name)
+elif sub == "remove":
+    if len(rest) >= 2 and rest[0] == "--scope": rest = rest[2:]
+    name = rest[0]
+    lines = open(st).read().splitlines() if os.path.exists(st) else []
+    with open(st, "w") as f:
+        for ln in lines:
+            if not ln.startswith(name + " "): f.write(ln + "\n")
+PY
+  chmod 755 "$T/bin/claude"
+  cat > "$T/bin/codex" <<'PY'
+#!/usr/bin/env python3
+import os, sys
+try:
+    os.fstat(0)
+except OSError:
+    sys.stderr.write("erro: fd 0 inválido\n")
+    sys.exit(92)
+if os.isatty(0) or sys.stdin.read() != "":
+    sys.stderr.write("erro: stdin não isolado\n")
+    sys.exit(93)
+cfg = os.path.join(os.environ["CODEX_HOME"], "config.toml")
+args = sys.argv[1:]
+sub, rest = args[1], args[2:]
+if sub == "add":
+    name = rest[0]; rest = rest[1:]
+    if rest and rest[0] == "--": rest = rest[1:]
+    with open(cfg, "a") as f: f.write(f'\n[mcp_servers.{name}]\ncommand = "{rest[0]}"\n')
+elif sub == "get":
+    name = rest[0]
+    txt = open(cfg).read() if os.path.exists(cfg) else ""
+    if f"[mcp_servers.{name}]\n" not in txt:
+        sys.stderr.write(f"Error: No MCP server named '{name}' found.\n")
+        sys.exit(1)
+    print(name)
+elif sub == "remove":
+    pass
+PY
+  chmod 755 "$T/bin/codex"
+
+  # 1) Pipe aberto (escritor não fecha fd nem envia EOF)
+  OUT="$(python3 -I - "$INSTALL" <<'PY' 2>&1
+import os, subprocess, sys
+install_sh = sys.argv[1]
+for client in ("claude", "codex"):
+    r_fd, w_fd = os.pipe()
+    p = subprocess.Popen([install_sh, "client", client], stdin=r_fd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    os.close(r_fd)
+    try:
+        out, _ = p.communicate(timeout=10)
+    except subprocess.TimeoutExpired:
+        p.kill(); p.communicate(); os.close(w_fd)
+        sys.exit(124)
+    os.close(w_fd)
+    if p.returncode != 0:
+        sys.stderr.write(f"pipe aberto falhou em {client}: rc={p.returncode}\n{out}\n")
+        sys.exit(1)
+print("OK pipe aberto")
+PY
+)"
+  RC=$?
+  expect_rc 0
+  expect_file "$H/.claude/servers.txt"
+  expect_file "$H/.codex/config.toml"
+
+  # 2) stdin fechado (<&-)
+  rm -f -- "$H/.claude/servers.txt" "$H/.codex/config.toml"
+  OUT="$("$INSTALL" client claude <&- 2>&1)"
+  RC=$?
+  expect_rc 0
+  expect_out "Registrado em claude como 'govbr'"
+  OUT="$("$INSTALL" client codex <&- 2>&1)"
+  RC=$?
+  expect_rc 0
+  expect_out "Registrado em codex como 'govbr'"
+  end
+}
+
+case_client_get_failure_safety() {
+  begin "falha ou timeout em get nunca trata servidor como ausente nem altera config"
+  new_env
+  install_ver 1.0.0-rc.4 rc4 SAFE
+  printf 'govbr /antigo/bin\n' > "$H/.claude/servers.txt"
+  printf '\n[mcp_servers.govbr]\ncommand = "/antigo/bin"\n' > "$H/.codex/config.toml"
+
+  # 1) claude mcp get retornando 124 (timeout)
+  export FAKE_CLAUDE_GET_RC=124
+  run client claude
+  expect_rc 1
+  expect_out "tempo esgotado"
+  expect_out "nenhuma configuração foi alterada"
+  run client claude --replace
+  expect_rc 1
+  expect_out "tempo esgotado"
+  expect_no_log "mcp add"
+  expect_no_log "mcp remove"
+  if [ "$(cat "$H/.claude/servers.txt")" != "govbr /antigo/bin" ]; then
+    fail "config claude alterada após timeout em get"
+  fi
+
+  # 2) claude mcp get retornando 1 com config corrompida
+  export FAKE_CLAUDE_GET_RC=1 FAKE_CLAUDE_GET_ERR=corrupt
+  run client claude
+  expect_rc 1
+  expect_out "não consegui verificar"
+  expect_out "nenhuma configuração foi alterada"
+  run client claude --replace
+  expect_rc 1
+  expect_no_log "mcp add"
+  expect_no_log "mcp remove"
+  if [ "$(cat "$H/.claude/servers.txt")" != "govbr /antigo/bin" ]; then
+    fail "config claude alterada após erro de config corrompida"
+  fi
+  unset FAKE_CLAUDE_GET_RC FAKE_CLAUDE_GET_ERR
+
+  # 3) codex mcp get retornando 1 com erro TOML/bootstrap
+  export FAKE_CODEX_GET_ERR=toml
+  run client codex
+  expect_rc 1
+  expect_out "não consegui verificar"
+  expect_out "nenhuma configuração foi alterada"
+  run client codex --replace
+  expect_rc 1
+  expect_no_log "mcp add"
+  expect_no_log "mcp remove"
+  grep -q -F 'command = "/antigo/bin"' "$H/.codex/config.toml" || fail "config codex alterada após erro TOML"
+  unset FAKE_CODEX_GET_ERR
+  end
+}
+
+case_client_codex_replace_timeout_warning() {
+  begin "codex --replace avisa sobre descarte de tool_timeout_sec (dry-run e real)"
+  new_env
+  install_ver 1.0.0-rc.4 rc4 CTO
+  run client codex --dry-run --replace
+  expect_rc 0
+  expect_out "codex mcp remove"
+  expect_out "tool_timeout_sec"
+  expect_out "[mcp_servers.govbr]"
+
+  run client codex --automate-cnis
+  expect_rc 0
+  printf 'tool_timeout_sec = 180\n' >> "$H/.codex/config.toml"
+
+  run client codex --replace --automate-cnis
+  expect_rc 0
+  expect_out "Aviso: --replace recria [mcp_servers.govbr]"
+  expect_out "tool_timeout_sec = 180"
+  expect_out "restaurar o timeout anterior"
+  if grep -q -F "tool_timeout_sec" "$H/.codex/config.toml"; then
+    fail "o instalador não deve editar config.toml diretamente"
+  fi
+  end
+}
+
+case_client_claude_trust_explanation() {
+  begin "client claude explica registro vs confiança de pasta e nunca grava hasTrustDialogAccepted"
+  new_env
+  install_ver 1.0.0-rc.4 rc4 TRUST
+  export FAKE_CLAUDE_UNTRUSTED=1
+  run client claude
+  expect_rc 0
+  expect_out "Registrado em claude como 'govbr'"
+  expect_out "--scope user"
+  expect_out "não conecta nem confia pastas automaticamente"
+  expect_out "pasta atual ainda não é confiável"
+  if grep -rq -F "hasTrustDialogAccepted" "$H"; then
+    fail "o instalador nunca deve escrever hasTrustDialogAccepted"
+  fi
+  unset FAKE_CLAUDE_UNTRUSTED
+  end
+}
+
 TESTS=(
   case_clean_install
   case_reinstall_identical
@@ -1070,10 +1524,16 @@ TESTS=(
   case_client_claude_install
   case_client_claude_existing
   case_client_dry_run
+  case_client_dry_run_missing_browse
   case_client_print
   case_client_automate_refused_rc3
   case_client_browse_missing
   case_client_codex
+  case_client_controlling_pty
+  case_client_open_pipe_and_closed_stdin
+  case_client_get_failure_safety
+  case_client_codex_replace_timeout_warning
+  case_client_claude_trust_explanation
   case_rehearsal_failure_protects_real
   case_client_without_install
   case_github_install

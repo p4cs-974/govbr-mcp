@@ -25,12 +25,15 @@ Por padrão, a automação fica desligada e `cnis_automation` não aparece em `t
 }
 ```
 
+Junto dessa configuração, ajuste o timeout de ferramenta do cliente para **pelo menos 180 s** (`tool_timeout_sec = 180` na seção `[mcp_servers.govbr]` do `config.toml` da Codex CLI, `MCP_TOOL_TIMEOUT=180000` no ambiente do Claude Code ou `timeout.execution: 180000` no OpenCode).
+
 Regras da flag e dependências:
 
 - `--automate-cnis` é independente de `--browse`, `--cnis-pdf` e `--pick-cnis`. Qualquer combinação é válida. Repetir `--automate-cnis` gera erro de uso no `stderr` e encerra com código 2.
 - O guia passo a passo (`guide_cnis`) e o seletor local de PDF (`cnis_summary` com `--pick-cnis` ou `--cnis-pdf`) continuam separados e funcionando sem alteração. Quando `--automate-cnis` está ativo, `cnis_automation` é o caminho principal do CNIS e `guide_cnis` permanece disponível como fallback manual.
-- Pré-requisito: o `browse` (Anomaly Browse) precisa estar instalado no `PATH` do cliente MCP e conectado ao navegador.
+- Pré-requisito: o `browse` (Anomaly Browse) precisa estar instalado no `PATH` do cliente MCP e conectado ao navegador. No instalador, `client print` e `client <claude|codex> --dry-run` funcionam mesmo sem `browse` no `PATH`, mas o registro real com `--automate-cnis` exige `browse` no `PATH`.
 - Tempo limite do cliente: configure o timeout das chamadas MCP para **pelo menos 180 s** (cobrindo o pior caso de 6 passos em `resume` somado ao lançamento/abertura do navegador). Em chamadas comuns, uma retomada costuma levar menos de 10 s.
+- Registro nos clientes pelo `install.sh`: `client claude` apenas registra em `--scope user` e não confia pastas automaticamente (rode `claude` na pasta para aceitar a confiança); `client codex --replace` recria `[mcp_servers.<nome>]` via `codex mcp remove` + `add` e descarta chaves manuais como `tool_timeout_sec` (o script avisa antes para que você adicione `tool_timeout_sec` de volta depois).
 
 ## Fluxo da ferramenta `cnis_automation`
 

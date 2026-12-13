@@ -49,6 +49,12 @@ bash install.sh client print
 
 Opções do comando `client`: `--browse` (abre fichas no [Browse](#browse-da-anomaly-opcional)), `--pick-cnis` (ativa o [seletor local de PDF](#conferência-local-do-pdf)), `--automate-cnis` (habilita `cnis_automation`; só é recusado em binários antigos que não anunciam a opção no `--help`), `--name <nome>` (padrão `govbr`), `--replace` e `--dry-run`. Para `--automate-cnis`, configure o tempo limite de ferramenta do cliente para **pelo menos 180 s** (ou **150 s** se usar apenas `--pick-cnis`; use **180 s** ao combinar os dois).
 
+Detalhes do comando `client`:
+
+- `client print` e `client <claude|codex> --dry-run` funcionam mesmo sem `browse` no `PATH`. Para registrar de verdade no cliente com `--browse` ou `--automate-cnis`, `browse` continua obrigatório no `PATH`.
+- No **Claude Code**, `install.sh client claude` apenas registra o servidor no escopo do usuário (`--scope user`); ele não conecta automaticamente nem marca pastas como confiáveis. O Claude Code só inicia o `govbr-mcp` em pastas onde você rodar `claude` e aceitar a confiança interativamente.
+- Na **Codex CLI**, `--replace` recria `[mcp_servers.<nome>]` com `codex mcp remove` e `codex mcp add`, o que descarta chaves manuais no `config.toml` (como `tool_timeout_sec`). O instalador avisa antes de substituir; adicione `tool_timeout_sec` novamente depois.
+
 Depois, rode `bash install.sh doctor` para conferir `arquitetura`, `glibc`, `initialize`, `automação do navegador: disponível (--automate-cnis)`, `browse`, `zenity`, `pdftotext` e sessão gráfica sem alterar nada. Reinicie o cliente e confirme as ferramentas listadas conforme o modo:
 
 - Padrão: `search_services`, `open_service` e `guide_cnis`.
@@ -332,7 +338,7 @@ Cada chamada é uma nova escolha. O servidor não guarda resultado entre chamada
     }
   }
   ```
-- Na **Codex CLI**, adicione `tool_timeout_sec = 180` (com `--automate-cnis`) ou `tool_timeout_sec = 150` (somente `--pick-cnis`) na seção `[mcp_servers.govbr]` de `~/.codex/config.toml`, ou no `config.toml` dentro de `$CODEX_HOME`. Se escolheu outro nome com `--name`, troque `govbr` pelo nome configurado. A chave `tool_timeout_sec` foi verificada com a Codex CLI em um `HOME` isolado via `codex mcp get govbr`.
+- Na **Codex CLI**, adicione `tool_timeout_sec = 180` (com `--automate-cnis`) ou `tool_timeout_sec = 150` (somente `--pick-cnis`) na seção `[mcp_servers.govbr]` de `~/.codex/config.toml`, ou no `config.toml` dentro de `$CODEX_HOME`. Se escolheu outro nome com `--name`, troque `govbr` pelo nome configurado. Ao atualizar com `install.sh client codex --replace`, a entrada é recriada via `codex mcp remove` + `add` e chaves manuais como `tool_timeout_sec` são descartadas (o instalador avisa antes); adicione a chave de volta em seguida. A chave `tool_timeout_sec` foi verificada com a Codex CLI em um `HOME` isolado via `codex mcp get govbr`.
 - No **Claude Code**, defina `MCP_TOOL_TIMEOUT=180000` (com `--automate-cnis`) ou `MCP_TOOL_TIMEOUT=150000` (somente `--pick-cnis`) no ambiente antes de iniciar o cliente. A variável aparece no binário do Claude Code, mas ainda não foi verificada de ponta a ponta em execução real.
 - Em uma área de trabalho real, o GTK pode registrar o arquivo escolhido na lista de arquivos recentes (`recently-used.xbel`). O servidor não controla esse registro.
 - Aceita só arquivo regular de até 20 MiB. O texto extraído tem limite de 8 MiB.

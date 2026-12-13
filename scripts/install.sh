@@ -223,7 +223,7 @@ extract_json_top() { # $1 string iniciando com '{'
 # Imprime "nome versão" se o binário responder ao initialize via stdio.
 probe_server() { # $1 binário
   local out line obj name="" version=""
-  out="$(printf '%s\n' "$INIT_REQUEST" | timeout 10 "$1" 2>/dev/null || true)"
+  out="$(printf '%s\n' "$INIT_REQUEST" | timeout --foreground 10 "$1" 2>/dev/null || true)"
   [ -n "$out" ] || return 1
   if command -v python3 >/dev/null 2>&1; then
     printf '%s\n' "$out" | python3 -I -c '
@@ -275,7 +275,12 @@ check_binary() { # $1 binário, $2 versão esperada
   [ "$version" = "$2" ] || die "versão do binário ($version) não confere com $2"
 }
 
-usage_text() { timeout 5 "$1" --help </dev/null 2>&1 || true; }
+usage_text() { timeout --foreground 5 "$1" --help </dev/null 2>&1 || true; }
+
+# Executa comando de cliente sem stdin e no mesmo grupo de processos do terminal.
+run_client_cmd() { # $@ comando e argumentos
+  timeout --foreground 60 "$@" </dev/null
+}
 
 file_sha() {
   local s
@@ -543,7 +548,7 @@ print_json() { # $1 nome, $2 binário, demais: argumentos do servidor
 
 # Roda add e get numa casa temporária; se falhar, a configuração real não é tocada.
 rehearse() { # usa os arrays add e get
-  local out rc=0
+  local out="" get_out="" rc=0
   if [ -d "$ROOT" ] && [ -w "$ROOT" ]; then
     REHEARSE_DIR="$(mktemp -d "$ROOT/.staging.rehearse.XXXXXX")"
   else
@@ -556,11 +561,23 @@ rehearse() { # usa os arrays add e get
     "XDG_STATE_HOME=$REHEARSE_DIR/.local/state" "XDG_CACHE_HOME=$REHEARSE_DIR/.cache"
     "CODEX_HOME=$REHEARSE_DIR/.codex" "CLAUDE_CONFIG_DIR=$REHEARSE_DIR/.claude"
   )
-  out="$(env "${envs[@]}" timeout 60 "${add[@]}" 2>&1 && env "${envs[@]}" timeout 60 "${get[@]}" 2>&1)" || rc=1
+  if out="$(env "${envs[@]}" timeout --foreground 60 "${add[@]}" </dev/null 2>&1)"; then
+    if get_out="$(env "${envs[@]}" timeout --foreground 60 "${get[@]}" </dev/null 2>&1)"; then
+      out+=$'\n'"$get_out"
+    else
+      rc=$?
+      out+=$'\n'"$get_out"
+    fi
+  else
+    rc=$?
+  fi
   rm -rf -- "${REHEARSE_DIR:?}"
   REHEARSE_DIR=""
   if [ "$rc" != 0 ]; then
-    printf '%s\n' "$out" >&2
+    [ -n "$out" ] && printf '%s\n' "$out" >&2
+    if [ "$rc" -eq 124 ]; then
+      die "tempo esgotado (60 s) durante o ensaio em casa temporária; a configuração real não foi alterada"
+    fi
     die "o ensaio em casa temporária falhou; a configuração real não foi alterada"
   fi
 }
@@ -568,7 +585,9 @@ rehearse() { # usa os arrays add e get
 cmd_client() {
   local target="" name="$DEFAULT_CLIENT_NAME" replace=0 dry=0 browse=0 pick=0 automate=0 bin help_out flag
   local -a args=() add=() get=() rm=()
-  local existing=0
+  local existing=0 get_out="" get_rc=0 absent_ok=0
+  local prev_codex_timeout="" codex_dir=""
+  local cmd_rc=0 rm_out="" post_get_out="" post_get_rc=0
 
   [ $# -ge 1 ] || usage_error "informe claude, codex ou print"
   target="$1"
@@ -610,10 +629,6 @@ cmd_client() {
       die "esta versão não suporta $flag; nada foi escrito"
     fi
   done
-  if [ "$browse" = 1 ] || [ "$automate" = 1 ]; then
-    command -v browse >/dev/null 2>&1 \
-      || die "--browse e --automate-cnis precisam do navegador 'browse' no PATH (https://github.com/anomalyco/browse). Nada foi instalado nem escrito."
-  fi
 
   args=()
   if [ "$browse" = 1 ]; then args+=(--browse); fi
@@ -644,27 +659,123 @@ cmd_client() {
     if [ "$replace" = 1 ]; then printf 'Real (se já existir): %s\n' "${rm[*]}"; fi
     printf 'Real: %s\n' "${add[*]}"
     printf 'Verificação: %s\n' "${get[*]}"
+    if { [ "$browse" = 1 ] || [ "$automate" = 1 ]; } && ! command -v browse >/dev/null 2>&1; then
+      printf "Aviso: --browse e --automate-cnis vão exigir 'browse' no PATH ao registrar de verdade.\n"
+    fi
+    if [ "$target" = codex ] && [ "$replace" = 1 ]; then
+      codex_dir="${CODEX_HOME:-${HOME:-}/.codex}"
+      printf "Aviso: 'codex mcp remove' + 'codex mcp add' recria [mcp_servers.%s] em %s/config.toml e descarta chaves manuais (como 'tool_timeout_sec').\n" "$name" "$codex_dir"
+    fi
     return 0
   fi
 
-  if timeout 60 "${get[@]}" >/dev/null 2>&1; then existing=1; fi
+  if [ "$browse" = 1 ] || [ "$automate" = 1 ]; then
+    command -v browse >/dev/null 2>&1 \
+      || die "--browse e --automate-cnis precisam do navegador 'browse' no PATH (https://github.com/anomalyco/browse). Nada foi instalado nem escrito."
+  fi
+
+  if get_out="$(run_client_cmd "${get[@]}" 2>&1)"; then
+    get_rc=0
+  else
+    get_rc=$?
+  fi
+  if [ "$get_rc" -eq 0 ]; then
+    existing=1
+  elif [ "$get_rc" -eq 124 ]; then
+    [ -n "$get_out" ] && printf '%s\n' "$get_out" >&2
+    die "tempo esgotado (60 s) ao verificar '$name' em $target; nenhuma configuração foi alterada"
+  elif [ "$get_rc" -ge 128 ]; then
+    [ -n "$get_out" ] && printf '%s\n' "$get_out" >&2
+    die "a verificação de '$name' em $target foi interrompida (código $get_rc); nenhuma configuração foi alterada"
+  else
+    if [ "$get_rc" -eq 1 ]; then
+      case "$target" in
+        claude)
+          if grep -q -F -- "No MCP server named \"$name\"" <<< "$get_out" \
+            && ! grep -qiE 'corrupted|configuration error|parse error' <<< "$get_out"; then
+            absent_ok=1
+          fi
+          ;;
+        codex)
+          if grep -q -F -- "No MCP server named '$name'" <<< "$get_out" \
+            && ! grep -qiE 'failed to load bootstrap configuration|TOML parse error' <<< "$get_out"; then
+            absent_ok=1
+          fi
+          ;;
+      esac
+    fi
+    if [ "$absent_ok" != 1 ]; then
+      [ -n "$get_out" ] && printf '%s\n' "$get_out" >&2
+      die "não consegui verificar se '$name' já existe em $target (código $get_rc); nenhuma configuração foi alterada"
+    fi
+  fi
+
   if [ "$existing" = 1 ] && [ "$replace" != 1 ]; then
     die "já existe uma entrada '$name' em $target; use --replace para substituí-la"
   fi
 
+  if [ "$target" = codex ] && [ "$existing" = 1 ]; then
+    if [[ "$get_out" =~ tool_timeout_sec:[[:space:]]*([0-9]+) ]]; then
+      prev_codex_timeout="${BASH_REMATCH[1]}"
+    fi
+  fi
+
   rehearse
   if [ "$existing" = 1 ]; then
-    timeout 60 "${rm[@]}" >/dev/null || die "não consegui remover a entrada anterior '$name'"
+    if [ "$target" = codex ]; then
+      codex_dir="${CODEX_HOME:-${HOME:-}/.codex}"
+      if [ -n "$prev_codex_timeout" ]; then
+        printf "Aviso: --replace recria [mcp_servers.%s] em %s/config.toml e descarta chaves personalizadas, incluindo o 'tool_timeout_sec = %s' atual.\n" "$name" "$codex_dir" "$prev_codex_timeout"
+      else
+        printf "Aviso: --replace recria [mcp_servers.%s] em %s/config.toml e descarta chaves personalizadas (como 'tool_timeout_sec').\n" "$name" "$codex_dir"
+      fi
+    fi
+    if rm_out="$(run_client_cmd "${rm[@]}" 2>&1)"; then
+      :
+    else
+      cmd_rc=$?
+      [ -n "$rm_out" ] && printf '%s\n' "$rm_out" >&2
+      if [ "$cmd_rc" -eq 124 ]; then
+        die "tempo esgotado (60 s) ao remover a entrada anterior '$name'"
+      fi
+      die "não consegui remover a entrada anterior '$name' (código $cmd_rc)"
+    fi
   fi
-  timeout 60 "${add[@]}" || die "falha ao registrar em $target"
-  if ! timeout 60 "${get[@]}" >/dev/null 2>&1; then
-    die "o cliente não confirmou o registro (get falhou)"
+
+  if run_client_cmd "${add[@]}"; then
+    :
+  else
+    cmd_rc=$?
+    if [ "$cmd_rc" -eq 124 ]; then
+      die "tempo esgotado (60 s) ao registrar em $target"
+    fi
+    die "falha ao registrar em $target (código $cmd_rc)"
+  fi
+
+  if post_get_out="$(run_client_cmd "${get[@]}" 2>&1)"; then
+    post_get_rc=0
+  else
+    post_get_rc=$?
+  fi
+  if [ "$post_get_rc" -ne 0 ]; then
+    [ -n "$post_get_out" ] && printf '%s\n' "$post_get_out" >&2
+    if [ "$post_get_rc" -eq 124 ]; then
+      die "tempo esgotado (60 s) ao confirmar o registro em $target (get falhou)"
+    fi
+    die "o cliente não confirmou o registro (get falhou, código $post_get_rc)"
   fi
 
   printf "Registrado em %s como '%s'.\n" "$target" "$name"
   printf 'Reinicie o cliente para carregar o servidor.\n'
+  if [ "$target" = claude ]; then
+    printf 'Observação: este comando apenas registra o servidor no escopo do usuário (--scope user); ele não conecta nem confia pastas automaticamente.\n'
+    printf "O Claude Code só inicia o servidor em pastas em que você rodar 'claude' e aceitar a confiança interativamente.\n"
+    if grep -qiE 'folder not trusted|Not checked' <<< "$post_get_out"; then
+      printf "A verificação do Claude Code indicou que a pasta atual ainda não é confiável; rode 'claude' nela e aceite a confiança para usar o servidor aqui.\n"
+    fi
+  fi
   if [ "$automate" = 1 ] || [ "$pick" = 1 ]; then
-    local motivo timeout_ms timeout_s note="" codex_dir
+    local motivo timeout_ms timeout_s note=""
     if [ "$automate" = 1 ]; then
       motivo="Para a automação do navegador"
       if [ "$pick" = 1 ]; then motivo="Para a automação do navegador e o seletor de extrato"; fi
@@ -685,6 +796,10 @@ cmd_client() {
         printf "%s, adicione 'tool_timeout_sec = %s'%s em [mcp_servers.%s] de %s/config.toml.\n" "$motivo" "$timeout_s" "$note" "$name" "$codex_dir"
         ;;
     esac
+  fi
+  if [ "$target" = codex ] && [ -n "$prev_codex_timeout" ]; then
+    codex_dir="${CODEX_HOME:-${HOME:-}/.codex}"
+    printf "Se quiser restaurar o timeout anterior, adicione novamente 'tool_timeout_sec = %s' em [mcp_servers.%s] de %s/config.toml.\n" "$prev_codex_timeout" "$name" "$codex_dir"
   fi
   printf 'Para remover depois: %s\n' "${rm[*]}"
 }
