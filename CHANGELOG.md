@@ -1,5 +1,13 @@
 # Changelog
 
+## [Não publicado]
+
+### Segurança e comportamento
+
+- **F1 (confirmação local de salários):** a opção `vinculos_contribuicoes_remuneracoes` só é clicada depois de um Sim seu numa janela local do Zenity na sua tela. `salary_confirmed=true` sozinho não basta. Cada chamada pergunta de novo, nada fica guardado, e a tela de escolha é conferida outra vez antes do clique. Sem Sim, nada é clicado. Novos status: `salary_consent_declined` (Não, janela fechada ou tempo esgotado) e `salary_consent_unavailable` (sem ambiente gráfico, sem Zenity ou falha do diálogo).
+- **F2 (sentido das opções):** as descrições de "Vínculos e contribuições", "Vínculos, contribuições e remunerações" e "Contribuições por Ano Civil" ficaram iguais no guia e na automação. Se o usuário já pediu um extrato sem valores de salário, o agente indica "Vínculos e contribuições" sem perguntar de novo.
+- **F3 (download não verificado):** o status `download_requested_unverified` agora orienta a conferência local pelo usuário. Não há nova tentativa automática nem `stop` e `start` para repetir o clique.
+
 ## [1.0.0-rc.4] - 2026-12-13
 
 > Candidato local, não publicado. Ainda não há tag, release publicada nem pacote público. Substitui a 1.0.0-rc.3.

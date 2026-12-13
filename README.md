@@ -76,7 +76,7 @@ Agente: [guide_cnis login] Abra https://meu.inss.gov.br/#/login numa aba sua e e
 Você: Entrei.
 Agente: [guide_cnis search] Abra Extrato de Contribuições (CNIS) e clique em Baixar Documento. Me avise quando estiver na lista.
 Você: Estou na lista.
-Agente: [guide_cnis select] Recomendo Vínculos e contribuições. A opção Vínculos, contribuições e remunerações inclui salários. Qual você escolhe?
+Agente: [guide_cnis select] Recomendo Vínculos e contribuições, que serve para comprovar vínculos sem valores de salário. A opção Vínculos, contribuições e remunerações inclui os valores de salário (remunerações). Qual você escolhe?
 Você: Vínculos e contribuições.
 Agente: Ao escolher, o download começa. Confira nos downloads do navegador e me diga "salvei" quando o PDF estiver salvo.
 Você: Salvei.
@@ -166,7 +166,7 @@ O servidor funciona sem nenhuma destas dependências. Busca, link e guia do CNIS
 | Recurso | O que instalar | Sem a dependência |
 |---|---|---|
 | Abrir a ficha no Browse (`--browse`) | `browse` no PATH do cliente | `open_service` devolve `opened: false` e o link oficial. O link também volta se o Browse não responder em 20 s. |
-| Automatizar navegação do CNIS (`--automate-cnis`) | `browse` (Anomaly Browse) no PATH do cliente e conectado (`browse status`) | `cnis_automation` devolve `browser_unavailable` (sem fallback automático; `guide_cnis` continua disponível). |
+| Automatizar navegação do CNIS (`--automate-cnis`) | `browse` (Anomaly Browse) no PATH do cliente e conectado (`browse status`). Só para a opção com remunerações, também `zenity` e um ambiente gráfico | `cnis_automation` devolve `browser_unavailable` (sem fallback automático; `guide_cnis` continua disponível). Sem `zenity` ou ambiente gráfico, a opção com remunerações devolve `salary_consent_unavailable`: nada é clicado e você baixa sozinho. |
 | Escolher o PDF no seletor (`--pick-cnis`) | `zenity`, `pdftotext` (pacote poppler-utils) e um ambiente gráfico com `DISPLAY`, `WAYLAND_DISPLAY` ou `BROADWAY_DISPLAY` preenchido | Sem ambiente gráfico: `no_desktop`. Sem `zenity`: `picker_missing`. Os dois saem antes de qualquer diálogo. Sem `pdftotext`: o diálogo abre, e só depois da escolha vem `tool_missing`. Instale o poppler-utils antes. |
 | Conferir um PDF indicado ao iniciar (`--cnis-pdf`) | `pdftotext` (pacote poppler-utils) | `tool_missing`. O servidor inicia mesmo assim. |
 
@@ -183,7 +183,7 @@ govbr-mcp [--browse] [--automate-cnis] [--cnis-pdf CAMINHO | --pick-cnis]
 Rodar `govbr-mcp --help` ou `govbr-mcp -h` imprime a linha de uso e sai com código 0.
 
 - `--browse`: abre fichas públicas no Browse. Com essa opção, `open_service` abre a aba sem nova confirmação do servidor. A aba abre quando o agente chama a ferramenta. Veja abaixo.
-- `--automate-cnis`: habilita a ferramenta opt-in `cnis_automation` para conduzir o extrato CNIS em janela visível e isolada do Browse (login humano, testada apenas em portal sintético local). Veja [docs/automation.md](docs/automation.md).
+- `--automate-cnis`: habilita a ferramenta opt-in `cnis_automation` para conduzir o extrato CNIS em janela visível e isolada do Browse (login humano, testada apenas em portal sintético local). A opção com remunerações só é clicada depois de você concordar no chat e dizer Sim numa janela local do Zenity na sua tela. Veja [docs/automation.md](docs/automation.md).
 - `--cnis-pdf CAMINHO`: confere o PDF do CNIS que você indicou ao iniciar o servidor.
 - `--pick-cnis`: abre um seletor de arquivos local quando o agente pede a conferência.
 

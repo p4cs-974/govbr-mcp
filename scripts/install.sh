@@ -511,9 +511,9 @@ cmd_doctor() {
     printf 'ausente browse: necessário para --browse e --automate-cnis; veja https://github.com/anomalyco/browse\n'
   fi
   if command -v zenity >/dev/null 2>&1; then
-    printf 'ok      zenity: escolha de arquivo na janela (--pick-cnis)\n'
+    printf 'ok      zenity: escolha de arquivo (--pick-cnis) e confirmação local de salários (--automate-cnis)\n'
   else
-    printf 'ausente zenity: necessário para --pick-cnis\n'
+    printf 'ausente zenity: necessário para --pick-cnis; sem ele, a opção com remunerações do --automate-cnis não é clicada\n'
   fi
   if command -v pdftotext >/dev/null 2>&1; then
     printf 'ok      pdftotext: leitura de PDF do CNIS\n'

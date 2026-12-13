@@ -20,6 +20,8 @@ mod tests;
 use browser::BrowseDriver;
 use scripts::{ClickOutcome, Counts, Destinations, Observation, Origin, Script, Target};
 
+use crate::consent::{SalaryConsent, Zenity};
+
 /// Ação pedida ao `cnis_automation`.
 #[derive(Deserialize, JsonSchema, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -57,7 +59,7 @@ pub struct AutomationParams {
     /// Opção de extrato escolhida pelo usuário. Só vale com action download.
     #[serde(default)]
     pub choice: Option<Choice>,
-    /// Use true somente se o usuário concordou em baixar valores de salário. Só vale com a opção de remunerações.
+    /// true somente depois que o usuário, já informado de que a opção inclui valores de salário, concordou expressamente em baixá-los; escolher ou nomear a opção não basta. Mesmo com true, o clique só acontece depois do Sim do usuário numa confirmação local na tela dele. Só vale com a opção de remunerações.
     #[serde(default)]
     pub salary_confirmed: bool,
 }
@@ -133,6 +135,10 @@ pub enum Status {
     ChoiceRequired,
     /// Opção com remunerações sem salary_confirmed=true. Nada foi clicado.
     SalaryConfirmationRequired,
+    /// O usuário recusou, fechou ou deixou expirar a confirmação local de salários. Nada foi clicado.
+    SalaryConsentDeclined,
+    /// A confirmação local de salários não pôde ser aberta. Nada foi clicado; o usuário pode clicar sozinho.
+    SalaryConsentUnavailable,
     /// Download pedido, mas a tela de escolha não está aberta agora. Nada foi clicado.
     ChoiceNotReady,
     /// Clicamos na opção e o Browse informou um download.
@@ -179,10 +185,16 @@ pub fn message(status: Status) -> &'static str {
             "A sessão do Meu INSS expirou. Peça ao usuário para entrar de novo com a conta gov.br na janela aberta pelo govbr-mcp. Quando ele terminar, chame cnis_automation com action resume."
         }
         Status::ChoiceRequired => {
-            "Chegou à tela de escolha do extrato CNIS, com três opções: “Vínculos e contribuições” (vinculos_contribuicoes); “Vínculos, contribuições e remunerações”, que inclui valores de salário (vinculos_contribuicoes_remuneracoes); e “Contribuições por Ano Civil (a partir de 11/2019)” (contribuicoes_ano_civil). Pergunte ao usuário qual quer. Nunca escolha por ele. Depois chame action download com a choice dele. Para a opção de remunerações, passe salary_confirmed=true somente se ele concordou expressamente em baixar os valores de salário."
+            "Chegou à tela de escolha do extrato CNIS. As três opções: “Vínculos e contribuições” (vinculos_contribuicoes) serve para comprovar vínculos sem valores de salário; “Vínculos, contribuições e remunerações” (vinculos_contribuicoes_remuneracoes) inclui os valores de salário (remunerações); “Contribuições por Ano Civil (a partir de 11/2019)” (contribuicoes_ano_civil) mostra a visão anual das contribuições a partir de 11/2019. Se o usuário já pediu sem ambiguidade um extrato sem valores de salário, essa é a escolha dele: chame action download com vinculos_contribuicoes, sem pedir outra confirmação. Se não, explique as três opções e pergunte qual ele quer; nunca escolha por ele. Para a opção com remunerações, explique que ela inclui valores de salário e só passe salary_confirmed=true depois da concordância expressa dele; o clique ainda depende do Sim dele numa confirmação local."
         }
         Status::SalaryConfirmationRequired => {
-            "A opção de remunerações inclui valores de salário. Nada foi clicado. Confirme com o usuário se ele concorda em baixar esses valores; só então chame action download de novo com salary_confirmed=true."
+            "A opção “Vínculos, contribuições e remunerações” inclui os valores de salário (remunerações) de cada vínculo. Nada foi clicado. Explique isso ao usuário e pergunte se ele concorda em baixar esses valores. Escolher ou nomear a opção não é concordância. Se ele concordar expressamente, chame action download de novo com salary_confirmed=true: o govbr-mcp abrirá na tela dele uma confirmação local (Sim ou Não), e só o Sim dado por ele nessa janela libera o clique."
+        }
+        Status::SalaryConsentDeclined => {
+            "O usuário não confirmou na janela local (respondeu Não, fechou a janela ou o tempo acabou). Nada foi clicado. Não pergunte de novo nem peça outra vez a opção com remunerações, a menos que o próprio usuário peça. Se ele quiser um extrato sem valores de salário, a opção é “Vínculos e contribuições”."
+        }
+        Status::SalaryConsentUnavailable => {
+            "Não foi possível abrir a confirmação local na tela do usuário (sem ambiente gráfico, sem Zenity ou falha do diálogo). Nada foi clicado: o govbr-mcp não clica na opção com remunerações sem essa confirmação. Se o usuário quiser esse extrato, ele mesmo pode clicar em “Vínculos, contribuições e remunerações” na janela aberta pelo govbr-mcp. Depois disso, não chame action download."
         }
         Status::ChoiceNotReady => {
             "A tela de escolha do extrato não está aberta agora. Nada foi clicado. Chame cnis_automation com action resume para chegar até ela e, depois, action download."
@@ -191,10 +203,10 @@ pub fn message(status: Status) -> &'static str {
             "O navegador informou um download depois do clique na opção escolhida. Isso não prova que o arquivo foi salvo, nem de onde veio, quem é o titular ou se é autêntico. Diga isso ao usuário. Se cnis_summary estiver disponível, ele pode ser usado como conferência opcional do PDF."
         }
         Status::DownloadRequestedUnverified => {
-            "O govbr-mcp clicou na opção escolhida, mas não viu o download acontecer. Peça ao usuário para conferir os downloads do navegador. Não diga que o download foi concluído. Não tente de novo automaticamente."
+            "O govbr-mcp clicou na opção escolhida, mas não viu o download acontecer. Isso não prova que falhou nem que deu certo. Peça ao usuário para conferir localmente, na lista de downloads do navegador ou na pasta de downloads, se o PDF chegou. Não diga que o download foi concluído. Não chame action download de novo nem use stop e start para tentar outra vez: o clique já foi feito. Se o PDF não estiver lá, o próprio usuário pode clicar na opção na janela aberta pelo govbr-mcp."
         }
         Status::DownloadAlreadyRequested => {
-            "Um download já foi pedido nesta sessão. Nada foi clicado de novo. Peça ao usuário para conferir os downloads do navegador; não peça outro download."
+            "Um download já foi pedido nesta sessão. Nada foi clicado de novo. Peça ao usuário para conferir localmente os downloads do navegador. Não peça outro download nem use stop e start para repetir o clique. Se o PDF não estiver lá, o próprio usuário pode clicar na opção na janela aberta pelo govbr-mcp."
         }
         Status::AmbiguousControl => {
             "Um controle necessário aparece mais de uma vez na página, ou mudou durante a verificação. O govbr-mcp não clicou nesse controle. Chame cnis_automation com action status; se persistir, peça ao usuário para seguir manualmente na janela aberta pelo govbr-mcp."
@@ -215,7 +227,7 @@ pub fn message(status: Status) -> &'static str {
             "O navegador devolveu um erro inesperado. A sessão continua aberta. Chame cnis_automation com action status; se o erro voltar, peça ao usuário para conferir o navegador e, se preciso, chame action stop e depois action start."
         }
         Status::Stopped => {
-            "A automação foi encerrada e a janela aberta pelo govbr-mcp foi fechada. Para usar de novo, chame cnis_automation com action start."
+            "A automação foi encerrada e a janela aberta pelo govbr-mcp foi fechada. Não abra uma nova sessão para repetir um download já pedido; chame action start só se o usuário pedir um novo extrato."
         }
     }
 }
@@ -262,6 +274,10 @@ pub(crate) trait Driver: Send + 'static {
 pub(crate) type Launch<D> =
     Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Result<D, DriveError>> + Send>> + Send + Sync>;
 
+/// Pergunta local ao usuário antes de um download com salários. Em produção mostra o Zenity; nos testes, um falso.
+pub(crate) type Confirm =
+    Arc<dyn Fn() -> Pin<Box<dyn Future<Output = SalaryConsent> + Send>> + Send + Sync>;
+
 const MAX_RESUME_STEPS: usize = 6;
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -277,6 +293,7 @@ pub(crate) struct Engine<D> {
     state: Arc<Mutex<Option<Session<D>>>>,
     launch: Launch<D>,
     destinations: Arc<Destinations>,
+    confirm: Confirm,
 }
 
 impl<D> Clone for Engine<D> {
@@ -285,16 +302,18 @@ impl<D> Clone for Engine<D> {
             state: Arc::clone(&self.state),
             launch: Arc::clone(&self.launch),
             destinations: Arc::clone(&self.destinations),
+            confirm: Arc::clone(&self.confirm),
         }
     }
 }
 
 impl<D: Driver> Engine<D> {
-    pub(crate) fn new(launch: Launch<D>, destinations: Destinations) -> Self {
+    pub(crate) fn new(launch: Launch<D>, destinations: Destinations, confirm: Confirm) -> Self {
         Self {
             state: Arc::new(Mutex::new(None)),
             launch,
             destinations: Arc::new(destinations),
+            confirm,
         }
     }
 
@@ -527,6 +546,14 @@ impl<D: Driver> Engine<D> {
             if let Some(res) = classify_download_observation(session, obs) {
                 return res;
             }
+        }
+        if choice == Choice::VinculosContribuicoesRemuneracoes
+            && let Some(res) = self.confirm_salary(slot).await
+        {
+            return res;
+        }
+        {
+            let session = slot.as_mut().expect("session exists");
             // Mark download requested BEFORE awaiting the click so request cancellation mid-flight
             // can never permit a second click.
             session.download = DownloadState::RequestedUnverified;
@@ -584,6 +611,39 @@ impl<D: Driver> Engine<D> {
                     .unwrap_or_else(|| finish_session(session, Status::ChoiceNotReady, false))
             }
         }
+    }
+
+    /// Pede a confirmação local e, só com o Sim, confere de novo a tela de escolha. `None` libera o clique;
+    /// `Some` encerra a chamada sem clicar. Nada é guardado: cada chamada pergunta de novo.
+    async fn confirm_salary(&self, slot: &mut Option<Session<D>>) -> Option<AutomationResult> {
+        match (self.confirm)().await {
+            SalaryConsent::Approved => {}
+            SalaryConsent::Declined => {
+                let session = slot.as_mut().expect("session exists");
+                return Some(finish_session(
+                    session,
+                    Status::SalaryConsentDeclined,
+                    false,
+                ));
+            }
+            SalaryConsent::Unavailable => {
+                let session = slot.as_mut().expect("session exists");
+                return Some(finish_session(
+                    session,
+                    Status::SalaryConsentUnavailable,
+                    false,
+                ));
+            }
+        }
+        // The page may have changed while the dialog was open: check it again before any click.
+        let session = slot.as_mut().expect("session exists");
+        let obs_res = session.driver.run(&Script::Observe).await;
+        let obs = match parse_observe_output(slot, obs_res, false) {
+            Ok(obs) => obs,
+            Err(res) => return Some(res),
+        };
+        let session = slot.as_mut().expect("session exists");
+        classify_download_observation(session, obs)
     }
 }
 
@@ -818,8 +878,9 @@ impl Automation {
             let tab_id = tab_id.clone();
             Box::pin(async move { BrowseDriver::launch(tab_id).await })
         });
+        let confirm: Confirm = Arc::new(|| Box::pin(async { Zenity::new().ask().await }));
         Self {
-            engine: Engine::new(launch, scripts::destinations()),
+            engine: Engine::new(launch, scripts::destinations(), confirm),
         }
     }
 

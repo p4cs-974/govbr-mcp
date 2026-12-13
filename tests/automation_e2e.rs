@@ -1,6 +1,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv6Addr, SocketAddr, TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
@@ -664,8 +665,40 @@ struct Wire {
     transcript: Vec<Value>,
 }
 
+/// A fake `zenity` on the server's PATH. It never shows a dialog: it records each call and exits with
+/// `exit_code` (0 is Sim, 1 is Não). Tests that reach the salary confirmation use it, never the real one.
+struct FakeZenity {
+    dir: PathBuf,
+    calls: PathBuf,
+}
+
+impl FakeZenity {
+    fn new(tag: &str, exit_code: u8) -> Self {
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join("automation-e2e-zenity")
+            .join(tag);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let calls = dir.join("calls.log");
+        let script = dir.join("zenity");
+        let body = format!(
+            "#!/bin/sh\necho called >> '{}'\nexit {exit_code}\n",
+            calls.display()
+        );
+        std::fs::write(&script, body).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        Self { dir, calls }
+    }
+
+    fn call_count(&self) -> usize {
+        std::fs::read_to_string(&self.calls)
+            .map(|raw| raw.lines().count())
+            .unwrap_or(0)
+    }
+}
+
 impl Wire {
-    fn spawn(portal_port: u16) -> Self {
+    fn spawn(portal_port: u16, zenity: Option<&FakeZenity>) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_govbr-mcp"));
         command
             .arg("--automate-cnis")
@@ -673,6 +706,18 @@ impl Wire {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if let Some(zenity) = zenity {
+            // Dummy display so the server reaches the fake zenity, and no real desktop variables.
+            let mut paths = vec![zenity.dir.clone()];
+            paths.extend(std::env::split_paths(
+                &std::env::var_os("PATH").unwrap_or_default(),
+            ));
+            command
+                .env("PATH", std::env::join_paths(paths).unwrap())
+                .env("BROADWAY_DISPLAY", ":99")
+                .env_remove("DISPLAY")
+                .env_remove("WAYLAND_DISPLAY");
+        }
         let mut child = command.spawn().expect("spawn govbr-mcp");
         let stdin = child.stdin.take();
         let stdout = child.stdout.take().unwrap();
@@ -814,11 +859,24 @@ struct E2eHarness {
 
 impl E2eHarness {
     fn new(mode: PortalMode, authenticated: bool, evil_port: Option<u16>) -> Self {
+        Self::build(mode, authenticated, evil_port, None)
+    }
+
+    fn with_consent(mode: PortalMode, authenticated: bool, zenity: &FakeZenity) -> Self {
+        Self::build(mode, authenticated, None, Some(zenity))
+    }
+
+    fn build(
+        mode: PortalMode,
+        authenticated: bool,
+        evil_port: Option<u16>,
+        zenity: Option<&FakeZenity>,
+    ) -> Self {
         let server = PortalServer::start(mode, authenticated);
         if let Some(ep) = evil_port {
             server.state.lock().unwrap().evil_port = Some(ep);
         }
-        let mut wire = Wire::spawn(server.port);
+        let mut wire = Wire::spawn(server.port, zenity);
         wire.initialize();
         let group = format!("govbr-mcp-cnis-{}", wire.server_pid());
         let download_prefix = format!("govbr-v107-e2e-{}-", std::process::id());
@@ -937,7 +995,8 @@ fn cleanup_test_downloads(prefix: &str) {
 #[test]
 #[ignore = "real Browse E2E; run with --features e2e-portal --test automation_e2e -- --ignored --test-threads=1"]
 fn e2e_shortcut_login_handoff_salary_gate_http_download_and_stop() {
-    let mut h = E2eHarness::new(PortalMode::ShortcutHome, false, None);
+    let zenity = FakeZenity::new("approve", 0);
+    let mut h = E2eHarness::with_consent(PortalMode::ShortcutHome, false, &zenity);
 
     let start = h.call_automation(json!({ "action": "start" }));
     assert_eq!(start["status"], "sign_in_required");
@@ -965,6 +1024,7 @@ fn e2e_shortcut_login_handoff_salary_gate_http_download_and_stop() {
     assert_eq!(salary_gate["download"], "none");
     assert_eq!(h.server.state.lock().unwrap().download_requests, 0);
 
+    // Sim in the local confirmation (fake zenity exit 0): one click, after exactly one ask.
     let dl = h.call_automation(json!({
         "action": "download",
         "choice": "vinculos_contribuicoes_remuneracoes",
@@ -974,6 +1034,7 @@ fn e2e_shortcut_login_handoff_salary_gate_http_download_and_stop() {
     assert_eq!(dl["download"], "observed");
     assert_eq!(dl["acted"], true);
     assert_eq!(h.server.state.lock().unwrap().download_requests, 1);
+    assert_eq!(zenity.call_count(), 1);
 
     let dl_repeat = h.call_automation(json!({
         "action": "download",
@@ -988,6 +1049,41 @@ fn e2e_shortcut_login_handoff_salary_gate_http_download_and_stop() {
     assert_eq!(stop["status"], "stopped");
     assert_eq!(stop["acted"], true);
 
+    h.finish_and_assert_clean(&[]);
+}
+
+#[test]
+#[ignore = "real Browse E2E; run with --features e2e-portal --test automation_e2e -- --ignored --test-threads=1"]
+fn e2e_salary_consent_decline_clicks_nothing() {
+    // Não in the local confirmation (fake zenity exit 1): the salary option is never clicked.
+    let zenity = FakeZenity::new("decline", 1);
+    let mut h = E2eHarness::with_consent(PortalMode::ShortcutHome, false, &zenity);
+
+    assert_eq!(
+        h.call_automation(json!({ "action": "start" }))["status"],
+        "sign_in_required"
+    );
+    h.server.state.lock().unwrap().authenticated = true;
+    h.server
+        .wait_until("sign-in page redirects to /home", |st| st.home_hits > 0);
+    assert_eq!(
+        h.call_automation(json!({ "action": "resume" }))["status"],
+        "choice_required"
+    );
+
+    let dl = h.call_automation(json!({
+        "action": "download",
+        "choice": "vinculos_contribuicoes_remuneracoes",
+        "salary_confirmed": true
+    }));
+    assert_eq!(dl["status"], "salary_consent_declined");
+    assert_eq!(dl["download"], "none");
+    assert_eq!(dl["acted"], false);
+    assert_eq!(zenity.call_count(), 1);
+    assert_eq!(h.server.state.lock().unwrap().download_requests, 0);
+
+    let stop = h.call_automation(json!({ "action": "stop" }));
+    assert_eq!(stop["status"], "stopped");
     h.finish_and_assert_clean(&[]);
 }
 

@@ -8,10 +8,12 @@ use tokio::sync::oneshot;
 
 use super::scripts::{Destinations, Script, Target};
 use super::{
-    Action, AutomationParams, AutomationResult, Choice, DownloadState, DriveError, Driver, Engine,
-    Launch, RunOutput, Screen, Status, message,
+    Action, AutomationParams, AutomationResult, Choice, Confirm, DownloadState, DriveError, Driver,
+    Engine, Launch, RunOutput, Screen, Status, message,
 };
+use crate::consent::SalaryConsent;
 
+/// One entry of the ordered log shared by the fake driver and the fake local confirmation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RecordedScript {
     Observe,
@@ -19,6 +21,8 @@ enum RecordedScript {
     ClickBaixar,
     SearchCnis,
     ClickChoice(Choice),
+    /// The local salary confirmation was asked (it never clicks).
+    Confirm,
 }
 
 impl From<&Script> for RecordedScript {
@@ -37,6 +41,22 @@ struct FakeRunStep {
     result: Result<RunOutput, DriveError>,
     started_tx: Option<oneshot::Sender<()>>,
     gate_rx: Option<oneshot::Receiver<()>>,
+}
+
+struct FakeConfirmStep {
+    answer: SalaryConsent,
+    started_tx: Option<oneshot::Sender<()>>,
+    gate_rx: Option<oneshot::Receiver<()>>,
+}
+
+impl FakeConfirmStep {
+    fn answer(answer: SalaryConsent) -> Self {
+        Self {
+            answer,
+            started_tx: None,
+            gate_rx: None,
+        }
+    }
 }
 
 impl FakeRunStep {
@@ -76,9 +96,11 @@ struct FakeState {
     launch_results: VecDeque<Result<(), DriveError>>,
     open_results: VecDeque<Result<(), DriveError>>,
     run_steps: VecDeque<FakeRunStep>,
+    confirm_steps: VecDeque<FakeConfirmStep>,
     close_gate: Option<oneshot::Receiver<()>>,
     launches: usize,
     opens: Vec<(String, Vec<String>)>,
+    /// Ordered log of driver runs and confirmations (`Confirm`), shared on purpose.
     runs: Vec<RecordedScript>,
     closes: usize,
     drops: usize,
@@ -166,7 +188,29 @@ fn make_engine() -> (Engine<FakeDriver>, Arc<StdMutex<FakeState>>) {
             }
         })
     });
-    (Engine::new(launch, test_destinations()), state)
+    let confirm_state = Arc::clone(&state);
+    let confirm: Confirm = Arc::new(move || {
+        let st = Arc::clone(&confirm_state);
+        Box::pin(async move {
+            let step = {
+                let mut guard = st.lock().unwrap();
+                guard.runs.push(RecordedScript::Confirm);
+                // Nothing scripted means the person did not say yes.
+                guard
+                    .confirm_steps
+                    .pop_front()
+                    .unwrap_or(FakeConfirmStep::answer(SalaryConsent::Declined))
+            };
+            if let Some(tx) = step.started_tx {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = step.gate_rx {
+                let _ = rx.await;
+            }
+            step.answer
+        })
+    });
+    (Engine::new(launch, test_destinations(), confirm), state)
 }
 
 fn params(action: Action) -> AutomationParams {
@@ -251,6 +295,8 @@ fn message_is_non_empty_for_every_status_and_uses_janela() {
         Status::SessionExpired,
         Status::ChoiceRequired,
         Status::SalaryConfirmationRequired,
+        Status::SalaryConsentDeclined,
+        Status::SalaryConsentUnavailable,
         Status::ChoiceNotReady,
         Status::DownloadObserved,
         Status::DownloadRequestedUnverified,
@@ -442,7 +488,10 @@ async fn salary_choice_confirmed_downloads_and_choices_precedence_wins_over_baix
         // Choices visible simultaneously with baixar=1: Choices precedence wins without clicking baixar.
         st.run_steps.push_back(obs_portal(0, 0, 0, 1, 1, 1, 1));
         st.run_steps.push_back(obs_choices());
+        st.run_steps.push_back(obs_choices());
         st.run_steps.push_back(click_ok(Some(true)));
+        st.confirm_steps
+            .push_back(FakeConfirmStep::answer(SalaryConsent::Approved));
     }
 
     let start = engine.handle(params(Action::Start)).await;
@@ -463,6 +512,8 @@ async fn salary_choice_confirmed_downloads_and_choices_precedence_wins_over_baix
         st.runs,
         vec![
             RecordedScript::Observe,
+            RecordedScript::Observe,
+            RecordedScript::Confirm,
             RecordedScript::Observe,
             RecordedScript::ClickChoice(Choice::VinculosContribuicoesRemuneracoes),
         ]
@@ -1328,4 +1379,513 @@ async fn cancel_mid_click_in_resume_does_not_leave_sign_in_required_with_cnis_sc
     let status = engine.handle(params(Action::Status)).await;
     assert_eq!(status.screen, Screen::Cnis);
     assert_eq!(status.status, Status::ChoiceNotReady);
+}
+
+fn approve_next() -> FakeConfirmStep {
+    FakeConfirmStep::answer(SalaryConsent::Approved)
+}
+
+fn answer_next(answer: SalaryConsent) -> FakeConfirmStep {
+    FakeConfirmStep::answer(answer)
+}
+
+fn click_choice_count(runs: &[RecordedScript], choice: Choice) -> usize {
+    runs.iter()
+        .filter(|r| **r == RecordedScript::ClickChoice(choice))
+        .count()
+}
+
+#[tokio::test]
+async fn salary_download_approved_confirms_strictly_before_one_click() {
+    let (engine, state) = make_engine();
+    {
+        let mut st = state.lock().unwrap();
+        st.run_steps.push_back(obs_choices()); // start
+        st.run_steps.push_back(obs_choices()); // download: first observe
+        st.run_steps.push_back(obs_choices()); // download: re-observe after Sim
+        st.run_steps.push_back(click_ok(Some(true)));
+        st.confirm_steps.push_back(approve_next());
+    }
+    assert_eq!(
+        engine.handle(params(Action::Start)).await.status,
+        Status::ChoiceRequired
+    );
+
+    let dl = engine
+        .handle(download_params(
+            Choice::VinculosContribuicoesRemuneracoes,
+            true,
+        ))
+        .await;
+    assert_eq!(dl.status, Status::DownloadObserved);
+    assert_eq!(dl.download, DownloadState::Observed);
+    assert!(dl.acted);
+
+    let st = state.lock().unwrap();
+    assert_eq!(
+        st.runs,
+        vec![
+            RecordedScript::Observe,
+            RecordedScript::Observe,
+            RecordedScript::Confirm,
+            RecordedScript::Observe,
+            RecordedScript::ClickChoice(Choice::VinculosContribuicoesRemuneracoes),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn salary_download_declined_never_clicks_and_later_plain_download_still_clicks() {
+    let (engine, state) = make_engine();
+    {
+        let mut st = state.lock().unwrap();
+        st.run_steps.push_back(obs_choices()); // start
+        st.run_steps.push_back(obs_choices()); // salary download: observe
+        st.run_steps.push_back(obs_choices()); // plain download: observe
+        st.run_steps.push_back(click_ok(Some(true)));
+        st.confirm_steps
+            .push_back(answer_next(SalaryConsent::Declined));
+    }
+    assert_eq!(
+        engine.handle(params(Action::Start)).await.status,
+        Status::ChoiceRequired
+    );
+
+    let salary = engine
+        .handle(download_params(
+            Choice::VinculosContribuicoesRemuneracoes,
+            true,
+        ))
+        .await;
+    assert_eq!(salary.status, Status::SalaryConsentDeclined);
+    assert_eq!(salary.download, DownloadState::None);
+    assert!(!salary.acted);
+    assert_eq!(salary.screen, Screen::Choices);
+
+    // No latch: the declined consent does not block a later download of another option.
+    let plain = engine
+        .handle(download_params(Choice::VinculosContribuicoes, false))
+        .await;
+    assert_eq!(plain.status, Status::DownloadObserved);
+    assert!(plain.acted);
+
+    let st = state.lock().unwrap();
+    assert_eq!(
+        click_choice_count(&st.runs, Choice::VinculosContribuicoesRemuneracoes),
+        0
+    );
+    assert_eq!(
+        click_choice_count(&st.runs, Choice::VinculosContribuicoes),
+        1
+    );
+}
+
+#[tokio::test]
+async fn salary_download_unavailable_never_clicks() {
+    let (engine, state) = make_engine();
+    {
+        let mut st = state.lock().unwrap();
+        st.run_steps.push_back(obs_choices());
+        st.run_steps.push_back(obs_choices());
+        st.confirm_steps
+            .push_back(answer_next(SalaryConsent::Unavailable));
+    }
+    assert_eq!(
+        engine.handle(params(Action::Start)).await.status,
+        Status::ChoiceRequired
+    );
+
+    let dl = engine
+        .handle(download_params(
+            Choice::VinculosContribuicoesRemuneracoes,
+            true,
+        ))
+        .await;
+    assert_eq!(dl.status, Status::SalaryConsentUnavailable);
+    assert_eq!(dl.download, DownloadState::None);
+    assert!(!dl.acted);
+    assert_eq!(
+        click_choice_count(
+            &state.lock().unwrap().runs,
+            Choice::VinculosContribuicoesRemuneracoes
+        ),
+        0
+    );
+}
+
+#[tokio::test]
+async fn salary_choice_without_flag_is_refused_before_any_driver_or_consent_call() {
+    let (engine, state) = make_engine();
+
+    let res = engine
+        .handle(download_params(
+            Choice::VinculosContribuicoesRemuneracoes,
+            false,
+        ))
+        .await;
+    assert_eq!(res.status, Status::SalaryConfirmationRequired);
+    assert!(!res.acted);
+
+    let st = state.lock().unwrap();
+    assert_eq!(st.launches, 0);
+    assert!(
+        st.runs.is_empty(),
+        "no driver or consent call: {:?}",
+        st.runs
+    );
+}
+
+#[tokio::test]
+async fn plain_and_civil_year_downloads_never_open_the_confirmation() {
+    for choice in [Choice::VinculosContribuicoes, Choice::ContribuicoesAnoCivil] {
+        let (engine, state) = make_engine();
+        {
+            let mut st = state.lock().unwrap();
+            st.run_steps.push_back(obs_choices());
+            st.run_steps.push_back(obs_choices());
+            st.run_steps.push_back(click_ok(Some(true)));
+        }
+        assert_eq!(
+            engine.handle(params(Action::Start)).await.status,
+            Status::ChoiceRequired
+        );
+        let dl = engine.handle(download_params(choice, false)).await;
+        assert_eq!(dl.status, Status::DownloadObserved, "{choice:?}");
+
+        let st = state.lock().unwrap();
+        assert!(
+            !st.runs.contains(&RecordedScript::Confirm),
+            "{choice:?} must not ask: {:?}",
+            st.runs
+        );
+    }
+}
+
+#[tokio::test]
+async fn approved_but_page_changed_during_consent_clicks_nothing() {
+    let changed: [(&str, FakeRunStep, Status); 4] = [
+        ("sign in", obs_sign_in(), Status::SessionExpired),
+        ("other origin", obs_other(), Status::UntrustedOrigin),
+        (
+            "duplicate choices",
+            obs_portal(0, 0, 0, 0, 2, 1, 1),
+            Status::AmbiguousControl,
+        ),
+        (
+            "partial choices",
+            obs_portal(0, 0, 0, 0, 1, 1, 0),
+            Status::UnrecognizedScreen,
+        ),
+    ];
+    for (label, step, expected) in changed {
+        let (engine, state) = make_engine();
+        {
+            let mut st = state.lock().unwrap();
+            st.run_steps.push_back(obs_choices()); // start
+            st.run_steps.push_back(obs_choices()); // download: first observe
+            st.run_steps.push_back(step); // re-observe after Sim
+            st.confirm_steps.push_back(approve_next());
+        }
+        assert_eq!(
+            engine.handle(params(Action::Start)).await.status,
+            Status::ChoiceRequired,
+            "{label}"
+        );
+        let dl = engine
+            .handle(download_params(
+                Choice::VinculosContribuicoesRemuneracoes,
+                true,
+            ))
+            .await;
+        assert_eq!(dl.status, expected, "{label}");
+        assert_eq!(dl.download, DownloadState::None, "{label}");
+        assert!(!dl.acted, "{label}");
+
+        let st = state.lock().unwrap();
+        assert_eq!(
+            st.runs.last(),
+            Some(&RecordedScript::Observe),
+            "{label}: the re-check is the last driver call"
+        );
+        assert_eq!(
+            click_choice_count(&st.runs, Choice::VinculosContribuicoesRemuneracoes),
+            0,
+            "{label}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn salary_download_off_the_choices_screen_never_asks() {
+    let (engine, state) = make_engine();
+    {
+        let mut st = state.lock().unwrap();
+        st.run_steps.push_back(obs_sign_in());
+        st.run_steps.push_back(obs_portal(0, 0, 0, 1, 0, 0, 0));
+    }
+    assert_eq!(
+        engine.handle(params(Action::Start)).await.status,
+        Status::SignInRequired
+    );
+
+    let dl = engine
+        .handle(download_params(
+            Choice::VinculosContribuicoesRemuneracoes,
+            true,
+        ))
+        .await;
+    assert_eq!(dl.status, Status::ChoiceNotReady);
+    assert!(!dl.acted);
+
+    let st = state.lock().unwrap();
+    assert!(!st.runs.contains(&RecordedScript::Confirm), "{:?}", st.runs);
+    assert!(st.runs.iter().all(|r| *r == RecordedScript::Observe));
+}
+
+#[tokio::test]
+async fn request_dropped_during_consent_clicks_nothing_and_next_call_works() {
+    let (engine, state) = make_engine();
+    let (started_tx, started_rx) = oneshot::channel();
+    let (_gate_tx, gate_rx) = oneshot::channel();
+    {
+        let mut st = state.lock().unwrap();
+        st.run_steps.push_back(obs_choices()); // start
+        st.run_steps.push_back(obs_choices()); // first download: observe
+        st.run_steps.push_back(obs_choices()); // next download: observe
+        st.run_steps.push_back(obs_choices()); // next download: re-observe
+        st.run_steps.push_back(click_ok(Some(true)));
+        st.confirm_steps.push_back(FakeConfirmStep {
+            answer: SalaryConsent::Approved,
+            started_tx: Some(started_tx),
+            gate_rx: Some(gate_rx),
+        });
+        st.confirm_steps.push_back(approve_next());
+    }
+    assert_eq!(
+        engine.handle(params(Action::Start)).await.status,
+        Status::ChoiceRequired
+    );
+    {
+        let dl_fut = engine.handle(download_params(
+            Choice::VinculosContribuicoesRemuneracoes,
+            true,
+        ));
+        tokio::pin!(dl_fut);
+        tokio::select! {
+            _ = &mut dl_fut => panic!("download finished while the consent was pending"),
+            _ = started_rx => {}
+        }
+        // Dropping dl_fut here cancels the request while the dialog is open.
+    }
+
+    let status = engine.handle(params(Action::Status)).await;
+    assert_eq!(status.download, DownloadState::None);
+    assert_eq!(status.status, Status::ChoiceRequired);
+    assert_eq!(
+        click_choice_count(
+            &state.lock().unwrap().runs,
+            Choice::VinculosContribuicoesRemuneracoes
+        ),
+        0
+    );
+
+    let next = engine
+        .handle(download_params(
+            Choice::VinculosContribuicoesRemuneracoes,
+            true,
+        ))
+        .await;
+    assert_eq!(next.status, Status::DownloadObserved);
+    assert_eq!(
+        click_choice_count(
+            &state.lock().unwrap().runs,
+            Choice::VinculosContribuicoesRemuneracoes
+        ),
+        1
+    );
+}
+
+#[tokio::test]
+async fn busy_while_the_consent_dialog_is_open() {
+    let (engine, state) = make_engine();
+    let (started_tx, started_rx) = oneshot::channel();
+    let (gate_tx, gate_rx) = oneshot::channel();
+    {
+        let mut st = state.lock().unwrap();
+        st.run_steps.push_back(obs_choices()); // start
+        st.run_steps.push_back(obs_choices()); // salary download: observe
+        st.confirm_steps.push_back(FakeConfirmStep {
+            answer: SalaryConsent::Declined,
+            started_tx: Some(started_tx),
+            gate_rx: Some(gate_rx),
+        });
+    }
+    assert_eq!(
+        engine.handle(params(Action::Start)).await.status,
+        Status::ChoiceRequired
+    );
+
+    let engine_bg = engine.clone();
+    let bg = tokio::spawn(async move {
+        engine_bg
+            .handle(download_params(
+                Choice::VinculosContribuicoesRemuneracoes,
+                true,
+            ))
+            .await
+    });
+    started_rx.await.unwrap();
+
+    assert_eq!(
+        engine.handle(params(Action::Status)).await.status,
+        Status::Busy
+    );
+    assert_eq!(
+        engine.handle(params(Action::Stop)).await.status,
+        Status::Busy
+    );
+    assert_eq!(
+        engine
+            .handle(download_params(Choice::VinculosContribuicoes, false))
+            .await
+            .status,
+        Status::Busy
+    );
+
+    let _ = gate_tx.send(());
+    let res = bg.await.unwrap();
+    assert_eq!(res.status, Status::SalaryConsentDeclined);
+    assert!(!res.acted);
+}
+
+#[tokio::test]
+async fn two_salary_requests_each_ask_and_only_the_second_approval_clicks() {
+    let (engine, state) = make_engine();
+    {
+        let mut st = state.lock().unwrap();
+        st.run_steps.push_back(obs_choices()); // start
+        st.run_steps.push_back(obs_choices()); // first request: observe
+        st.run_steps.push_back(obs_choices()); // second request: observe
+        st.run_steps.push_back(obs_choices()); // second request: re-observe
+        st.run_steps.push_back(click_ok(Some(true)));
+        st.confirm_steps
+            .push_back(answer_next(SalaryConsent::Declined));
+        st.confirm_steps.push_back(approve_next());
+    }
+    assert_eq!(
+        engine.handle(params(Action::Start)).await.status,
+        Status::ChoiceRequired
+    );
+
+    let first = engine
+        .handle(download_params(
+            Choice::VinculosContribuicoesRemuneracoes,
+            true,
+        ))
+        .await;
+    assert_eq!(first.status, Status::SalaryConsentDeclined);
+
+    let second = engine
+        .handle(download_params(
+            Choice::VinculosContribuicoesRemuneracoes,
+            true,
+        ))
+        .await;
+    assert_eq!(second.status, Status::DownloadObserved);
+
+    let st = state.lock().unwrap();
+    assert_eq!(
+        st.runs
+            .iter()
+            .filter(|r| **r == RecordedScript::Confirm)
+            .count(),
+        2
+    );
+    assert_eq!(
+        click_choice_count(&st.runs, Choice::VinculosContribuicoesRemuneracoes),
+        1
+    );
+}
+
+#[tokio::test]
+async fn salary_flag_alone_cannot_bypass_local_consent() {
+    for answer in [SalaryConsent::Declined, SalaryConsent::Unavailable] {
+        let (engine, state) = make_engine();
+        {
+            let mut st = state.lock().unwrap();
+            st.run_steps.push_back(obs_choices());
+            st.run_steps.push_back(obs_choices());
+            st.confirm_steps.push_back(answer_next(answer));
+        }
+        assert_eq!(
+            engine.handle(params(Action::Start)).await.status,
+            Status::ChoiceRequired
+        );
+        let res = engine
+            .handle(download_params(
+                Choice::VinculosContribuicoesRemuneracoes,
+                true,
+            ))
+            .await;
+        assert!(!res.acted, "{answer:?}");
+        assert_eq!(res.download, DownloadState::None, "{answer:?}");
+
+        let st = state.lock().unwrap();
+        assert_eq!(
+            click_choice_count(&st.runs, Choice::VinculosContribuicoesRemuneracoes),
+            0,
+            "{answer:?}"
+        );
+    }
+}
+
+#[test]
+fn choice_required_and_cnis_select_name_the_three_options_and_their_meanings() {
+    let labels = [
+        "“Vínculos e contribuições”",
+        "“Vínculos, contribuições e remunerações”",
+        "“Contribuições por Ano Civil (a partir de 11/2019)”",
+    ];
+    let tails = [
+        "serve para comprovar vínculos sem valores de salário",
+        "inclui os valores de salário (remunerações)",
+        "mostra a visão anual das contribuições a partir de 11/2019",
+    ];
+    let select = crate::cnis::guide(crate::cnis::CnisStep::Select).instruction;
+    for (name, text) in [
+        ("ChoiceRequired", message(Status::ChoiceRequired)),
+        ("cnis Select", select),
+    ] {
+        for label in labels {
+            assert!(text.contains(label), "{name} misses {label}");
+        }
+        for tail in tails {
+            assert!(text.contains(tail), "{name} misses {tail}");
+        }
+    }
+}
+
+#[test]
+fn unverified_requested_and_stopped_messages_never_tell_the_agent_to_retry() {
+    for status in [
+        Status::DownloadRequestedUnverified,
+        Status::DownloadAlreadyRequested,
+    ] {
+        let msg = message(status);
+        assert!(msg.contains("stop e start"), "{status:?}: {msg}");
+    }
+    assert!(message(Status::Stopped).contains("Não abra uma nova sessão"));
+
+    let every = [
+        Status::DownloadRequestedUnverified,
+        Status::DownloadAlreadyRequested,
+        Status::Stopped,
+        Status::SalaryConsentDeclined,
+        Status::SalaryConsentUnavailable,
+    ];
+    for status in every {
+        let msg = message(status);
+        assert!(!msg.contains("tente de novo"), "{status:?}: {msg}");
+        assert!(!msg.contains("tentar novamente"), "{status:?}: {msg}");
+    }
 }

@@ -23,9 +23,9 @@ const DIALOG: &str = "zenity";
 const PDFTOTEXT: &str = "pdftotext";
 const DIALOG_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_STDOUT_BYTES: u64 = 64 * 1024;
-const MAX_STDERR_BYTES: u64 = 4 * 1024;
+pub(crate) const MAX_STDERR_BYTES: u64 = 4 * 1024;
 /// Longest wait for a killed dialog to exit, so a stuck child cannot hold the picker.
-const REAP_LIMIT: Duration = Duration::from_secs(2);
+pub(crate) const REAP_LIMIT: Duration = Duration::from_secs(2);
 /// GTK messages for a display it cannot open. Matched only, never returned or logged.
 const NO_DISPLAY_MESSAGES: [&[u8]; 2] = [b"Failed to open display", b"cannot open display"];
 
@@ -182,7 +182,7 @@ impl Picker {
                 ErrorKind::NotFound => Pick::PickerMissing,
                 _ => Pick::PickerFailed,
             })?;
-        let mut dialog = Dialog(Some(child));
+        let mut dialog = Dialog::new(child);
         let (Some(stdout), Some(stderr)) =
             (dialog.child().stdout.take(), dialog.child().stderr.take())
         else {
@@ -222,21 +222,25 @@ impl Default for Picker {
 /// Owns the dialog until it has been waited for. Dropped earlier (a cancelled pick), it kills the
 /// dialog and reaps it in the background: a killed child nobody waits for stays a zombie under
 /// the server until the next dialog.
-struct Dialog(Option<Child>);
+pub(crate) struct Dialog(Option<Child>);
 
 impl Dialog {
-    fn child(&mut self) -> &mut Child {
+    pub(crate) fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+
+    pub(crate) fn child(&mut self) -> &mut Child {
         self.0.as_mut().expect("the dialog is owned until it exits")
     }
 
     /// The dialog exited and was waited for, so Drop has nothing to kill.
-    fn exited(&mut self) {
+    pub(crate) fn exited(&mut self) {
         self.0 = None;
     }
 
     /// Kills the dialog and waits for it, at most REAP_LIMIT. If that wait times out, Drop
     /// still reaps it in the background.
-    async fn kill_and_reap(&mut self) {
+    pub(crate) async fn kill_and_reap(&mut self) {
         let Some(child) = self.0.as_mut() else {
             return;
         };
@@ -272,24 +276,27 @@ impl Drop for Dialog {
 async fn dialog_output(
     child: &mut Child,
     stdout: ChildStdout,
-    mut stderr: ChildStderr,
+    stderr: ChildStderr,
 ) -> io::Result<Option<(Vec<u8>, Vec<u8>, ExitStatus)>> {
     let mut out = Vec::new();
-    let mut err = Vec::new();
     let mut stdout = stdout.take(MAX_STDOUT_BYTES + 1);
-    let drain_stderr = async {
-        let _ = (&mut stderr)
-            .take(MAX_STDERR_BYTES)
-            .read_to_end(&mut err)
-            .await;
-        let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
-    };
-    let (read_out, ()) = tokio::join!(stdout.read_to_end(&mut out), drain_stderr);
+    let (read_out, err) = tokio::join!(stdout.read_to_end(&mut out), capture_stderr(stderr));
     read_out?;
     if out.len() as u64 > MAX_STDOUT_BYTES {
         return Ok(None);
     }
     Ok(Some((out, err, child.wait().await?)))
+}
+
+/// Drains a dialog's stderr to its end. Keeps only the first 4 KiB, for the no-display check.
+pub(crate) async fn capture_stderr(mut stderr: ChildStderr) -> Vec<u8> {
+    let mut err = Vec::new();
+    let _ = (&mut stderr)
+        .take(MAX_STDERR_BYTES)
+        .read_to_end(&mut err)
+        .await;
+    let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
+    err
 }
 
 /// Maps the dialog's exit to an outcome. Exit 1 is Cancel, but GTK also exits 1 when it cannot
@@ -304,7 +311,7 @@ fn exit_outcome(code: Option<i32>, stderr: &[u8]) -> Result<(), Pick> {
     }
 }
 
-fn names_missing_display(stderr: &[u8]) -> bool {
+pub(crate) fn names_missing_display(stderr: &[u8]) -> bool {
     NO_DISPLAY_MESSAGES
         .iter()
         .any(|needle| stderr.windows(needle.len()).any(|window| window == *needle))
@@ -321,12 +328,12 @@ fn parse_path(out: &[u8]) -> Result<PathBuf, Pick> {
 }
 
 /// Zenity's `--timeout` in whole seconds, rounded up, at least 1.
-fn dialog_timeout_arg(limit: Duration) -> String {
+pub(crate) fn dialog_timeout_arg(limit: Duration) -> String {
     let secs = limit.as_secs() + u64::from(limit.subsec_nanos() > 0);
     secs.max(1).to_string()
 }
 
-fn has_display(var: impl Fn(&str) -> Option<OsString>) -> bool {
+pub(crate) fn has_display(var: impl Fn(&str) -> Option<OsString>) -> bool {
     ["DISPLAY", "WAYLAND_DISPLAY", "BROADWAY_DISPLAY"]
         .into_iter()
         .any(|name| var(name).is_some_and(|value| !value.is_empty()))

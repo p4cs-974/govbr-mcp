@@ -525,9 +525,9 @@ async fn done_and_select_say_who_decided_and_what_the_options_mean() {
     let text = select["instruction"].as_str().unwrap();
     for phrase in [
         "remunerações",
-        "sem salários",
+        "sem valores de salário",
         "pelo nome",
-        "O agente não escolhe por você",
+        "o agente não escolhe por você",
         "o download começa",
     ] {
         assert!(text.contains(phrase), "select lacks {phrase:?}: {text}");

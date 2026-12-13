@@ -395,6 +395,14 @@ fn with_automate_flag_exposes_tool_and_instructions_in_all_combos() {
             auto_tool["inputSchema"]["additionalProperties"],
             json!(false)
         );
+        let salary_desc = auto_tool["inputSchema"]["properties"]["salary_confirmed"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(
+            salary_desc
+                .contains("o clique só acontece depois do Sim do usuário numa confirmação local"),
+            "{args:?} salary_confirmed description lacks the local consent: {salary_desc}"
+        );
         let (code, _) = wire.finish();
         assert_eq!(code, Some(0), "{args:?}");
     }
@@ -577,6 +585,36 @@ fn default_build_ignores_e2e_portal_port_and_shutdown_closes_tab_group() {
         "expected shutdown to call tabs close: {close_calls:?}"
     );
     assert_eq!(close_calls[0]["group"], group);
+}
+
+#[test]
+fn salary_download_without_a_session_never_spawns_zenity() {
+    let rig = FakeBrowseRig::new("salary-no-session", true);
+    // A recording zenity on PATH, and a display set: only the missing session can stop a spawn.
+    let log = rig.state_dir.join("zenity.calls");
+    let zenity = rig.bin_dir.join("zenity");
+    let body = format!("#!/bin/sh\necho called >> '{}'\nexit 0\n", log.display());
+    std::fs::write(&zenity, body).unwrap();
+    std::fs::set_permissions(&zenity, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut wire = Wire::spawn(&["--automate-cnis"], Some(&rig), &[("DISPLAY", ":99")]);
+    wire.initialize();
+
+    let res = wire.tool(
+        "cnis_automation",
+        json!({
+            "action": "download",
+            "choice": "vinculos_contribuicoes_remuneracoes",
+            "salary_confirmed": true
+        }),
+    );
+    assert_eq!(res["status"], "not_started");
+    assert_eq!(res["acted"], false);
+
+    let (code, _) = wire.finish();
+    assert_eq!(code, Some(0));
+    assert!(!log.exists(), "zenity was spawned without a session");
+    assert!(rig.tool_calls("tabs", "new").is_empty());
 }
 
 #[test]

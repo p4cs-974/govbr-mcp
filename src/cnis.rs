@@ -113,7 +113,7 @@ pub const RECIPE: [StepGuide; 5] = [
     StepGuide {
         step: CnisStep::Select,
         url: None,
-        instruction: "Veja as três opções e escolha você mesmo pelo nome, não pela posição. “Vínculos e contribuições” serve para comprovar vínculos sem salários. “Vínculos, contribuições e remunerações” inclui os valores de salário (remunerações). “Contribuições por Ano Civil (a partir de 11/2019)” mostra a visão anual. O agente não escolhe por você e espera a sua escolha. Ao escolher, o download começa.",
+        instruction: "Veja as três opções e escolha você mesmo pelo nome, não pela posição. “Vínculos e contribuições” serve para comprovar vínculos sem valores de salário. “Vínculos, contribuições e remunerações” inclui os valores de salário (remunerações). “Contribuições por Ano Civil (a partir de 11/2019)” mostra a visão anual das contribuições a partir de 11/2019. Se você já disse ao agente que quer um extrato sem valores de salário, a sua opção é “Vínculos e contribuições”: o agente indica essa e não pergunta de novo. Se não, o agente não escolhe por você e espera a sua escolha. Ao escolher, o download começa.",
         entry_controls: &[],
         expected_controls: &[
             "Vínculos e contribuições",
