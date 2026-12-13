@@ -247,44 +247,6 @@ async fn scenario<F: Future<Output = Value>>(
     }
 }
 
-/// True once the pid in `pid_file` has exited or is a zombie. Polls for up to 2 s.
-/// Panics when the fake never recorded its pid: under load a fake can be killed by a 300 ms
-/// budget before its first line runs, and that must fail loudly, not pass or look like a survivor.
-fn process_gone(pid_file: &Path) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(2);
-    let pid: u32 = loop {
-        let parsed = std::fs::read_to_string(pid_file)
-            .ok()
-            .and_then(|text| text.trim().parse().ok());
-        if let Some(pid) = parsed {
-            break pid;
-        }
-        if Instant::now() > deadline {
-            panic!("hung fake never recorded its pid in {}", pid_file.display());
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    };
-    loop {
-        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-            Err(_) => return true,
-            // The state is the first field after the parenthesised command name.
-            Ok(stat) => {
-                let state = stat
-                    .rsplit(')')
-                    .next()
-                    .and_then(|r| r.split_whitespace().next());
-                if state == Some("Z") {
-                    return true;
-                }
-            }
-        }
-        if Instant::now() > deadline {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-}
-
 /// True once the pid in `pid_file` has no /proc entry at all. A zombie (`Z`) is not reaped.
 /// Async, so the runtime can run a reaping task while this waits. Polls for up to 3 s.
 async fn process_reaped(pid_file: &Path) -> bool {
@@ -769,14 +731,51 @@ async fn pdftotext_that_hangs_fails_quickly_and_is_killed() {
             let pick = picker.pick().await;
             assert!(started.elapsed() < Duration::from_secs(5));
             assert!(
-                process_gone(&case_dir(case).join("pdftotext.pid")),
-                "the hung pdftotext survived its timeout"
+                process_reaped(&case_dir(case).join("pdftotext.pid")).await,
+                "the hung pdftotext was not reaped after its timeout"
             );
             json!(pick)
         },
     )
     .await;
     assert_eq!(run.value, json!({ "status": "failed" }));
+}
+
+#[tokio::test]
+async fn dropped_pick_during_pdftotext_reaps_it_and_frees_the_picker() {
+    let case = "dropped_pick_during_pdftotext_reaps_it_and_frees_the_picker";
+    let dir = fresh_dir(case);
+    let pdf = dir.join("cnis.pdf");
+    write_pdf(&pdf, CNIS_2P);
+    let run = scenario(
+        case,
+        Desktop::Broadway,
+        &[("FAKE_PICK", pdf.as_os_str())],
+        async {
+            let picker =
+                Picker::with_tools(script("zenity.sh"), script("pdftotext-hang.sh"), LONG, LONG);
+            // The dialog answers at once; pdftotext hangs until the pick is dropped.
+            let dropped = tokio::time::timeout(Duration::from_millis(1500), picker.pick()).await;
+            assert!(
+                dropped.is_err(),
+                "the hung pdftotext should outlive the drop"
+            );
+            assert!(
+                process_reaped(&case_dir(case).join("pdftotext.pid")).await,
+                "pdftotext was not reaped when the pick was dropped"
+            );
+            // No call between the check and this one: the picker must already be idle,
+            // so the next pick runs a dialog instead of returning Busy at once.
+            let next = tokio::time::timeout(Duration::from_millis(500), picker.pick()).await;
+            json!(next.ok())
+        },
+    )
+    .await;
+    assert_eq!(
+        run.value,
+        Value::Null,
+        "the picker stayed busy after a dropped pick"
+    );
 }
 
 #[tokio::test]

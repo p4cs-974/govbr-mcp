@@ -1447,9 +1447,10 @@ fn cancel_during_processing_stops_pdftotext_and_frees_the_picker() {
     let pid = wait_for_pid(&rig.pdftotext_pid_file());
     assert_eq!(rig.runs("zenity"), 1, "the dialog did not pick the PDF");
     wire.cancel(hung);
+    // No further calls: the server itself must reap the killed pdftotext. A zombie is a failure.
     assert!(
-        gone_within(pid, Duration::from_secs(2)),
-        "pdftotext {pid} survived the cancel"
+        reaped_within(pid, Duration::from_secs(3)),
+        "pdftotext {pid} was not reaped while the server was idle"
     );
     assert!(
         !wire.saw_response(hung),
@@ -1461,6 +1462,49 @@ fn cancel_during_processing_stops_pdftotext_and_frees_the_picker() {
         wire.tool("cnis_summary", json!({})),
         recognized_json(),
         "the picker stayed busy after a cancel during processing"
+    );
+    let captured = wire.finish();
+    assert_clean(&captured, &pdf);
+}
+
+#[test]
+#[ignore = "~20 s: the pdftotext timeout, run with --ignored"]
+fn timed_out_pdftotext_is_reaped_while_the_server_is_idle() {
+    let rig = Rig::new("timeout-processing");
+    let pdf = synthetic_pdf("timeout-processing.pdf", CNIS_PAGES);
+    rig.set_pick(&pdf);
+    rig.set_mode("pick");
+    rig.set_pdftotext("hang");
+    let mut wire = Wire::spawn(&rig, &["--pick-cnis"]);
+    wire.initialize();
+
+    let started = Instant::now();
+    let hung = wire.start_call("cnis_summary", json!({}));
+    let pid = wait_for_pid(&rig.pdftotext_pid_file());
+    let reply = wire
+        .response(hung, Duration::from_secs(22))
+        .unwrap_or_else(|| panic!("the hung pdftotext {pid} never returned a summary"));
+    assert!(
+        started.elapsed() < Duration::from_secs(22),
+        "the timeout took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        reply["result"]["structuredContent"]["status"],
+        json!("failed")
+    );
+
+    // No further calls: the server itself must reap the timed-out pdftotext.
+    assert!(
+        reaped_within(pid, Duration::from_secs(3)),
+        "pdftotext {pid} was not reaped while the server was idle"
+    );
+
+    rig.set_pdftotext("run");
+    assert_eq!(
+        wire.tool("cnis_summary", json!({})),
+        recognized_json(),
+        "the picker stayed busy after a timed-out pdftotext"
     );
     let captured = wire.finish();
     assert_clean(&captured, &pdf);

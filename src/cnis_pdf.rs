@@ -10,13 +10,14 @@ use std::time::Duration;
 use schemars::JsonSchema;
 use serde::Serialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::process::Command;
+use tokio::process::{Child, Command};
 
 use crate::catalog::normalize;
 
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_PDF_BYTES: u64 = 20 * 1024 * 1024;
 const MAX_TEXT_BYTES: u64 = 8 * 1024 * 1024;
+const REAP_LIMIT: Duration = Duration::from_secs(2);
 // Linux values; std has no named constants for them.
 const O_NONBLOCK: i32 = 0o4000;
 const O_NOCTTY: i32 = 0o400;
@@ -89,6 +90,37 @@ fn same_state(before: &Metadata, after: &Metadata) -> bool {
         && before.ctime_nsec() == after.ctime_nsec()
 }
 
+/// Owns the pdftotext child until it has been waited for. Dropped earlier (a timeout, a failed
+/// run, or a client cancel that drops the call), it kills the child and reaps it in the background:
+/// a killed child nobody waits for stays a zombie under the server.
+struct Pdftotext(Option<Child>);
+
+impl Pdftotext {
+    fn child(&mut self) -> &mut Child {
+        self.0.as_mut().expect("the child is owned until it exits")
+    }
+
+    /// The child exited and was waited for, so Drop has nothing to kill.
+    fn exited(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Pdftotext {
+    fn drop(&mut self) {
+        let Some(mut child) = self.0.take() else {
+            return;
+        };
+        let _ = child.start_kill();
+        // Without a runtime, kill_on_drop on the command is the last resort.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                let _ = tokio::time::timeout(REAP_LIMIT, child.wait()).await;
+            });
+        }
+    }
+}
+
 async fn run_pdftotext(program: &OsStr, bytes: Vec<u8>, deadline: tokio::time::Instant) -> Summary {
     let mut command = Command::new(program);
     command
@@ -97,12 +129,15 @@ async fn run_pdftotext(program: &OsStr, bytes: Vec<u8>, deadline: tokio::time::I
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
-    let mut child = match command.spawn() {
+    let child = match command.spawn() {
         Ok(child) => child,
         Err(e) if e.kind() == ErrorKind::NotFound => return Summary::ToolMissing,
         Err(_) => return Summary::Failed,
     };
-    let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+    let mut running = Pdftotext(Some(child));
+    let (Some(mut stdin), Some(stdout)) =
+        (running.child().stdin.take(), running.child().stdout.take())
+    else {
         return Summary::Failed;
     };
     let run = async {
@@ -117,16 +152,18 @@ async fn run_pdftotext(program: &OsStr, bytes: Vec<u8>, deadline: tokio::time::I
         };
         let (written, text) = tokio::join!(write, read);
         let text = text.ok().filter(|t| t.len() as u64 <= MAX_TEXT_BYTES)?;
-        (written && child.wait().await.ok()?.success()).then_some(text)
+        if !written {
+            return None;
+        }
+        let status = running.child().wait().await.ok()?;
+        running.exited();
+        status.success().then_some(text)
     };
     match tokio::time::timeout_at(deadline, run).await {
         Ok(Some(text)) => analyze(&String::from_utf8_lossy(&text)),
-        _ => {
-            // Timeout, oversize output or a failed run: signal only. kill_on_drop lets tokio reap it,
-            // so the pick never waits on the child.
-            let _ = child.start_kill();
-            Summary::Failed
-        }
+        // Timeout, oversize output or a failed run: `running` drops here and reaps the child, so
+        // the pick never waits on it.
+        _ => Summary::Failed,
     }
 }
 
