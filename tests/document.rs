@@ -285,6 +285,57 @@ fn process_gone(pid_file: &Path) -> bool {
     }
 }
 
+/// True once the pid in `pid_file` has no /proc entry at all. A zombie (`Z`) is not reaped.
+/// Async, so the runtime can run a reaping task while this waits. Polls for up to 3 s.
+async fn process_reaped(pid_file: &Path) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let pid: u32 = loop {
+        let parsed = std::fs::read_to_string(pid_file)
+            .ok()
+            .and_then(|text| text.trim().parse().ok());
+        if let Some(pid) = parsed {
+            break pid;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "hung fake never recorded its pid in {}",
+            pid_file.display()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let entry = PathBuf::from(format!("/proc/{pid}"));
+    loop {
+        if !entry.exists() {
+            return true;
+        }
+        if Instant::now() > deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// True when the pid in `pid_file` has no /proc entry. Blocking on purpose: call it right after
+/// `pick()` returns, with no `.await` in between, so the runtime gets no turn to reap an orphan.
+/// Only a reap done by `pick()` itself can pass. Polls for at most 500 ms.
+fn reaped_now(pid_file: &Path) -> bool {
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let pid: u32 = std::fs::read_to_string(pid_file)
+        .ok()
+        .and_then(|text| text.trim().parse().ok())
+        .unwrap_or_else(|| panic!("hung fake never recorded its pid in {}", pid_file.display()));
+    let entry = PathBuf::from(format!("/proc/{pid}"));
+    loop {
+        if !entry.exists() {
+            return true;
+        }
+        if Instant::now() > deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 // Picker cases. Each runs in a child process; the body is what the child computes.
 
 #[tokio::test]
@@ -686,8 +737,8 @@ async fn dialog_that_hangs_is_timed_out_and_killed() {
             let pick = picker.pick().await;
             assert!(started.elapsed() < Duration::from_secs(5));
             assert!(
-                process_gone(&case_dir(case).join("dialog.pid")),
-                "the hung dialog survived its timeout"
+                reaped_now(&case_dir(case).join("dialog.pid")),
+                "the hung dialog was not reaped when pick() returned"
             );
             json!(pick)
         },
@@ -745,9 +796,10 @@ async fn dropped_pick_kills_dialog_and_frees_the_picker() {
                 "the hung dialog should outlive the timeout"
             );
             assert!(
-                process_gone(&case_dir(case).join("dialog.pid")),
-                "the dialog survived the dropped pick"
+                process_reaped(&case_dir(case).join("dialog.pid")).await,
+                "the dialog was not reaped after the dropped pick"
             );
+            // No call between the check and this one: the picker must already be idle.
             // The second call must run a dialog (cancel), not return Busy.
             json!(picker.pick().await)
         },

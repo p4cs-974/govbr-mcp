@@ -24,6 +24,8 @@ const PDFTOTEXT: &str = "pdftotext";
 const DIALOG_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_STDOUT_BYTES: u64 = 64 * 1024;
 const MAX_STDERR_BYTES: u64 = 4 * 1024;
+/// Longest wait for a killed dialog to exit, so a stuck child cannot hold the picker.
+const REAP_LIMIT: Duration = Duration::from_secs(2);
 /// GTK messages for a display it cannot open. Matched only, never returned or logged.
 const NO_DISPLAY_MESSAGES: [&[u8]; 2] = [b"Failed to open display", b"cannot open display"];
 
@@ -161,7 +163,7 @@ impl Picker {
         if !has_display(|name| std::env::var_os(name)) {
             return Err(Pick::NoDesktop);
         }
-        let mut child = Command::new(&self.inner.dialog)
+        let child = Command::new(&self.inner.dialog)
             .arg("--file-selection")
             // Zenity closes itself if the server is killed and never drops this dialog.
             .arg(format!(
@@ -180,23 +182,29 @@ impl Picker {
                 ErrorKind::NotFound => Pick::PickerMissing,
                 _ => Pick::PickerFailed,
             })?;
-        let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
-            let _ = child.start_kill();
+        let mut dialog = Dialog(Some(child));
+        let (Some(stdout), Some(stderr)) =
+            (dialog.child().stdout.take(), dialog.child().stderr.take())
+        else {
+            dialog.kill_and_reap().await;
             return Err(Pick::PickerFailed);
         };
         let outcome = tokio::time::timeout(
             self.inner.dialog_timeout,
-            dialog_output(&mut child, stdout, stderr),
+            dialog_output(dialog.child(), stdout, stderr),
         )
         .await;
         let (out, err, status) = match outcome {
-            Ok(Ok(Some(output))) => output,
+            Ok(Ok(Some(output))) => {
+                dialog.exited();
+                output
+            }
             Ok(Ok(None)) | Ok(Err(_)) => {
-                let _ = child.start_kill();
+                dialog.kill_and_reap().await;
                 return Err(Pick::PickerFailed);
             }
             Err(_) => {
-                let _ = child.start_kill();
+                dialog.kill_and_reap().await;
                 return Err(Pick::PickerTimeout);
             }
         };
@@ -208,6 +216,53 @@ impl Picker {
 impl Default for Picker {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Owns the dialog until it has been waited for. Dropped earlier (a cancelled pick), it kills the
+/// dialog and reaps it in the background: a killed child nobody waits for stays a zombie under
+/// the server until the next dialog.
+struct Dialog(Option<Child>);
+
+impl Dialog {
+    fn child(&mut self) -> &mut Child {
+        self.0.as_mut().expect("the dialog is owned until it exits")
+    }
+
+    /// The dialog exited and was waited for, so Drop has nothing to kill.
+    fn exited(&mut self) {
+        self.0 = None;
+    }
+
+    /// Kills the dialog and waits for it, at most REAP_LIMIT. If that wait times out, Drop
+    /// still reaps it in the background.
+    async fn kill_and_reap(&mut self) {
+        let Some(child) = self.0.as_mut() else {
+            return;
+        };
+        let _ = child.start_kill();
+        let reaped = matches!(
+            tokio::time::timeout(REAP_LIMIT, child.wait()).await,
+            Ok(Ok(_))
+        );
+        if reaped {
+            self.exited();
+        }
+    }
+}
+
+impl Drop for Dialog {
+    fn drop(&mut self) {
+        let Some(mut child) = self.0.take() else {
+            return;
+        };
+        let _ = child.start_kill();
+        // Without a runtime, kill_on_drop on the child is the last resort.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                let _ = tokio::time::timeout(REAP_LIMIT, child.wait()).await;
+            });
+        }
     }
 }
 

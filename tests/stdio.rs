@@ -867,6 +867,21 @@ fn gone_within(pid: u32, limit: Duration) -> bool {
     }
 }
 
+/// True when `pid` has no /proc entry within `limit`. A zombie (`Z`) is not reaped.
+fn reaped_within(pid: u32, limit: Duration) -> bool {
+    let entry = Path::new("/proc").join(pid.to_string()).join("status");
+    let deadline = Instant::now() + limit;
+    loop {
+        if !entry.exists() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 fn recognized_json() -> Value {
     json!({
         "status": "recognized",
@@ -1482,4 +1497,35 @@ fn client_disconnect_with_a_dialog_open_closes_the_dialog_and_exits() {
     );
     assert_eq!(status.code(), Some(0), "exit after {exit:?}");
     wire.finish();
+}
+
+#[test]
+fn cancelled_dialog_is_reaped_while_the_server_is_idle() {
+    let rig = Rig::new("cancel-reaped");
+    rig.set_mode("hang");
+    let mut wire = Wire::spawn(&rig, &["--pick-cnis"]);
+    wire.initialize();
+
+    let pending = wire.start_call("cnis_summary", json!({}));
+    let pid = wait_for_pid(&rig.pid_file());
+    wire.cancel(pending);
+    // No further calls: the server itself must reap the killed dialog. A zombie is a failure.
+    assert!(
+        reaped_within(pid, Duration::from_secs(3)),
+        "dialog {pid} was not reaped while the server was idle"
+    );
+    assert!(
+        !wire.saw_response(pending),
+        "rmcp answered a cancelled request"
+    );
+
+    rig.set_mode("cancel");
+    assert_eq!(
+        wire.tool("cnis_summary", json!({})),
+        cancelled_json(),
+        "the picker stayed busy after a cancel"
+    );
+    let pdf = synthetic_pdf("cancel-reaped.pdf", CNIS_PAGES);
+    let captured = wire.finish();
+    assert_clean(&captured, &pdf);
 }
