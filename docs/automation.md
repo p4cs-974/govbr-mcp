@@ -1,0 +1,94 @@
+# Automação do extrato CNIS (`--automate-cnis`)
+
+Este documento descreve a automação opcional da jornada do CNIS no Meu INSS pela ferramenta `cnis_automation`.
+
+> **Aviso.** O `govbr-mcp` é não oficial e não tem vínculo com gov.br, INSS ou Governo Federal. Você continua responsável pelo login, pelas autorizações e pela conferência do documento baixado.
+
+## O que é e como ativar
+
+A flag `--automate-cnis` habilita a ferramenta `cnis_automation`, que conduz a navegação no Meu INSS usando uma janela própria do navegador controlada pelo Browse da Anomaly.
+
+```text
+govbr-mcp [--browse] [--automate-cnis] [--cnis-pdf CAMINHO | --pick-cnis]
+```
+
+Por padrão, a automação fica desligada e `cnis_automation` não aparece em `tools/list`. Para ativar, passe `--automate-cnis` nos argumentos do servidor no cliente MCP:
+
+```json
+{
+  "mcpServers": {
+    "govbr": {
+      "command": "/caminho/absoluto/govbr-mcp",
+      "args": ["--automate-cnis"]
+    }
+  }
+}
+```
+
+Regras da flag e dependências:
+
+- `--automate-cnis` é independente de `--browse`, `--cnis-pdf` e `--pick-cnis`. Qualquer combinação é válida. Repetir `--automate-cnis` gera erro de uso no `stderr` e encerra com código 2.
+- O guia passo a passo (`guide_cnis`) e o seletor local de PDF (`cnis_summary` com `--pick-cnis` ou `--cnis-pdf`) continuam separados e funcionando sem alteração.
+- Pré-requisito: o `browse` (Anomaly Browse) precisa estar instalado no `PATH` do cliente MCP e conectado ao navegador.
+- Tempo limite do cliente: configure o timeout das chamadas MCP para pelo menos **120 s**. Uma chamada inteira tem limite interno abaixo de ~100 s no pior caso, e uma retomada comum com `resume` costuma levar menos de 10 s.
+
+## Fluxo da ferramenta `cnis_automation`
+
+A ferramenta aceita apenas três campos fixos e recusa qualquer campo desconhecido (`url`, `selector`, `script`, `tab` ou `path` são rejeitados):
+
+- `action`: `start`, `resume`, `download`, `status` ou `stop`.
+- `choice` (somente com `action: "download"`): `vinculos_contribuicoes`, `vinculos_contribuicoes_remuneracoes` ou `contribuicoes_ano_civil`.
+- `salary_confirmed` (booleano, somente com `choice: "vinculos_contribuicoes_remuneracoes"`): exige `true` após concordância expressa do usuário.
+
+A resposta tem sempre cinco campos: `status`, `screen`, `download`, `acted` (booleano que indica se esta chamada clicou, digitou, abriu ou fechou algo no navegador) e `message` (mensagem fixa em português para o agente e o usuário).
+
+### Passo a passo da jornada
+
+1. **`start`**: se não houver sessão ativa, inicia o processo filho do `browse mcp`, abre `https://meu.inss.gov.br/` em uma janela isolada do `govbr-mcp` e inicia a observação. Se já existir sessão ativa, comporta-se como `resume` e não abre uma segunda aba.
+2. **Entrada manual no gov.br (`sign_in_required`)**: quando a aba cai na tela de login (`sso.acesso.gov.br` ou botão de entrada do portal), a automação para e devolve `sign_in_required`. Você digita senha, código de segundo fator (2FA), captcha e consentimento diretamente na janela aberta. Nenhum script lê ou toca nas telas de login do gov.br.
+3. **`resume`**: depois que você conclui o login, o agente chama `resume`. A automação navega pelo portal (pelo atalho **Extrato de Contribuições (CNIS)** ou buscando `CNIS` no campo **Do que você precisa?**, seguido de **Baixar Documento**) até alcançar a tela com as três opções de extrato.
+4. **Escolha do extrato (`choice_required`)**: quando as três opções estão visíveis e únicas na tela, a automação devolve `choice_required`. O agente deve perguntar a você qual opção baixar e nunca escolher por conta própria:
+   - `vinculos_contribuicoes`: "Vínculos e contribuições".
+   - `vinculos_contribuicoes_remuneracoes`: "Vínculos, contribuições e remunerações" (inclui valores de salário).
+   - `contribuicoes_ano_civil`: "Contribuições por Ano Civil (a partir de 11/2019)".
+   Se você escolher a opção com remunerações, o agente precisa da sua concordância expressa antes de enviar `salary_confirmed: true`. Sem esse campo como `true`, a chamada devolve `salary_confirmation_required` e não clica em nada.
+5. **`download`**: confere se a tela de escolha está aberta e se o controle da opção escolhida é único, registra que o download foi pedido e clica na opção.
+6. **`stop`**: fecha o grupo de abas criado pelo `govbr-mcp` (incluindo eventuais popups abertos pelo clique) e encerra o processo filho do Browse. Repetir `stop` sem sessão ativa continua devolvendo `stopped` (`acted: false`). Quando o cliente MCP fecha a entrada padrão, o servidor também encerra a sessão automaticamente.
+
+Para consultar o último estado conhecido da sessão sem acessar o navegador (`acted: false`), o agente pode chamar `action: "status"`.
+
+## Limites de segurança e privacidade
+
+- **Origens fixas.** A automação só atua em `https://meu.inss.gov.br` e reconhece `https://sso.acesso.gov.br` apenas como parada para entrada manual. Não existe parâmetro para abrir outro endereço, e qualquer desvio para outra origem bloqueia e interrompe a automação (`untrusted_origin`).
+- **Janela e grupo isolados por processo.** A aba abre em janela própria (`newWindow: true`) com identificador e grupo vinculados ao PID do servidor (`govbr-mcp-cnis-<pid>`). O `govbr-mcp` nunca lista nem altera abas abertas por você, nunca fecha o relay compartilhado do Browse e só encerra o seu próprio processo filho.
+- **Sem armazenamento de credenciais.** O servidor não lê senhas, não salva cookies em disco, não acessa chaveiros do sistema e não toca no DOM das telas de login.
+- **Zero vazamento de conteúdo da página.** As respostas devolvem apenas os enums de estado (`status`, `screen`, `download`), `acted` e uma mensagem estática em português. Texto da página, DOM, URLs, títulos e logs do navegador nunca são devolvidos ao cliente nem gravados em `stderr`.
+- **Parada imediata diante de incerteza.** Se um botão ou opção aparecer duplicado ou mudar durante a verificação (`ambiguous_control`), se a página não bater com nenhuma tela conhecida ou atingir o limite de 6 iterações por chamada (`unrecognized_screen`), se a sessão expirar (`session_expired`) ou se a aba sumir (`tab_lost`), a automação para sem repetir cliques nem tentar adivinhar a próxima tela.
+
+## Download observado vs. não verificado
+
+Depois do clique em `download`, o `govbr-mcp` observa a aba por até 8 segundos procurando sinais de início de download:
+
+- **`download_observed`** (`download: "observed"`): durante a janela de espera, o Browse capturou uma resposta com `content-disposition: attachment` ou `content-type: application/pdf`, ou o gancho temporário na página detectou um download de PDF (`blob:` ou `data:application/pdf`).
+- **`download_requested_unverified`** (`download: "requested_unverified"`): o clique na opção foi executado, mas nenhum desses sinais apareceu no prazo. Peça para o usuário conferir os downloads do navegador; o agente não deve afirmar que o arquivo foi baixado nem tentar clicar de novo.
+
+Limites importantes do download:
+
+- Nenhum dos dois status prova que o arquivo foi gravado em disco, nem atesta origem, titularidade ou autenticidade do PDF.
+- O `govbr-mcp` não lê `~/Downloads` automaticamente. Para fazer a conferência opcional do arquivo baixado, inicie o servidor com `--pick-cnis` ou `--cnis-pdf` e use `cnis_summary`.
+- O estado de download é persistente na sessão: uma vez disparado o clique (mesmo se a chamada for cancelada antes do fim), `download` não volta para `none`. Uma nova chamada de `download` devolve `download_already_requested` sem clicar novamente, evitando downloads duplicados.
+
+## Tabela resumida dos status e solução de problemas
+
+| Status | Quando acontece | O que fazer |
+|---|---|---|
+| `browser_unavailable` | O binário `browse` falta no `PATH`, o relay não está conectado ou a inicialização falhou. | Verifique a instalação e a conexão do Anomaly Browse no navegador e chame `start` de novo. |
+| `busy` | Outra chamada de `cnis_automation` ainda está em andamento neste servidor. | Aguarde alguns segundos e chame `status` antes de tentar outra ação. |
+| `timed_out` | Uma operação no navegador excedeu o prazo interno (sessão mantida). | Chame `status` para ver a tela atual; depois retome com `resume` ou confira a janela aberta. |
+| `tab_lost` | A janela ou aba aberta pelo `govbr-mcp` foi fechada e a sessão foi limpa. | Chame `start` para abrir uma nova sessão, se quiser recomeçar. |
+| `untrusted_origin` | A aba foi para fora das origens permitidas ou caiu em `about:blank` após bloqueio. | Confira a janela aberta manualmente. Não chame `resume` de forma automática. |
+| `ambiguous_control` | Um controle esperado aparece mais de uma vez ou mudou entre a checagem e o clique. | Nada foi clicado. Chame `status`; se persistir, continue manualmente na janela aberta. |
+| `unrecognized_screen` | Tela desconhecida no portal, conjunto incompleto de opções ou limite de 6 passos atingido. | Confira a janela do Meu INSS manualmente e avance por lá se precisar. |
+| `session_expired` | A sessão já esteve autenticada antes, mas voltou para a tela de login do gov.br. | Entre de novo com sua conta gov.br na janela aberta e depois chame `resume`. |
+
+Outros status possíveis no fluxo normal: `not_started` (falta chamar `start`), `invalid_request` (combinação inválida de `action`, `choice` e `salary_confirmed`), `sign_in_required`, `choice_required`, `salary_confirmation_required`, `choice_not_ready` (a tela de escolha não está aberta agora; chame `resume`), `download_observed`, `download_requested_unverified`, `download_already_requested`, `failed` (erro inesperado do navegador com sessão mantida; chame `status` ou reinicie com `stop` e `start`) e `stopped`.
