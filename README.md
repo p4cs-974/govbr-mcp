@@ -132,7 +132,18 @@ Cada chamada é uma nova escolha. O servidor não guarda resultado entre chamada
 
 ## Tempo, privacidade e limites
 
-- O diálogo fica aberto até 120 s. Depois da escolha, a leitura e o `pdftotext` têm 20 s no total. Configure o tempo limite de ferramentas do cliente para pelo menos 150 s. No OpenCode, confira o tempo limite de ferramentas MCP do cliente.
+- O diálogo fica aberto até 120 s. Depois da escolha, a leitura e o `pdftotext` têm 20 s no total. Configure o tempo limite de ferramentas do cliente para pelo menos 150 s. No OpenCode 2.5.1, esse limite é `timeout.execution` (em milissegundos) na entrada do servidor. Sem ele, chamadas de até 100 s concluíram no teste com diálogo falso. Com `150000`, o limite cobre 120 s + 20 s. Ao expirar, o OpenCode cancela a chamada e o servidor fecha o diálogo:
+
+  ```json
+  {
+    "$schema": "https://opencode.ai/config.json",
+    "mcp": { "servers": { "govbr": {
+      "type": "local",
+      "command": ["/caminho/govbr-mcp/target/debug/govbr-mcp", "--pick-cnis"],
+      "timeout": { "execution": 150000 }
+    } } }
+  }
+  ```
 - Em uma área de trabalho real, o GTK pode registrar o arquivo escolhido na lista de arquivos recentes (`recently-used.xbel`). O servidor não controla esse registro.
 - Aceita só arquivo regular de até 20 MiB. O texto extraído tem limite de 8 MiB.
 - O reconhecimento por palavras não comprova origem, titularidade, autenticidade, tempo de contribuição nem direito a benefício. Uma referência MM/AAAA pode aparecer por vários motivos. PDFs digitalizados sem texto podem não ser reconhecidos.
