@@ -14,9 +14,16 @@ serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt", "io-std", "process", "time"] }
 unicode-normalization = "0.1"
 
+[features]
+e2e-portal = []
+
 # Keep the fast edit loop without storing full dependency debug information.
 [profile.dev]
 debug = 0
 
 [profile.release]
 strip = "symbols"
+
+[[test]]
+name = "automation_e2e"
+required-features = ["e2e-portal"]

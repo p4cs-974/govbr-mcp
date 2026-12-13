@@ -457,7 +457,8 @@ fn cnis_pdf_flag_needs_exactly_one_path() {
 // ---------------------------------------------------------------------------------------------
 
 const PROTOCOL: &str = "2025-06-18";
-const USAGE: &str = "uso: govbr-mcp [--browse] [--cnis-pdf CAMINHO | --pick-cnis]\n";
+const USAGE: &str =
+    "uso: govbr-mcp [--browse] [--automate-cnis] [--cnis-pdf CAMINHO | --pick-cnis]\n";
 const REPLY: Duration = Duration::from_secs(10);
 const STEPS: [&str; 5] = ["login", "search", "select", "download", "done"];
 /// Two pages, three distinct MM/AAAA tokens.

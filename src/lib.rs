@@ -1,3 +1,4 @@
+pub mod automation;
 mod browse;
 mod catalog;
 mod cnis;

@@ -1,0 +1,562 @@
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Output, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+const PROTOCOL: &str = "2025-06-18";
+const USAGE: &str =
+    "uso: govbr-mcp [--browse] [--automate-cnis] [--cnis-pdf CAMINHO | --pick-cnis]\n";
+const REPLY: Duration = Duration::from_secs(10);
+
+const FAKE_BROWSE_SH: &str = r#"#!/bin/sh
+d="$GOVBR_FAKE_BROWSE_STATE"
+printf '%s\n' "$*" >> "$d/browse.args"
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$d/rpc.jsonl"
+  case "$line" in
+    *'"method":"initialize"'*)
+      rest=${line#*'"id":'}; id=${rest%%[!0-9]*}
+      printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" '{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"fake-browse","version":"0"}}'
+      ;;
+    *'"method":"tools/call"'*)
+      rest=${line#*'"id":'}; id=${rest%%[!0-9]*}
+      case "$line" in
+        *'"name":"tabs"'*)
+          case "$line" in
+            *'"action":"close"'*)
+              printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" '{"content":[{"type":"text","text":"{\"closed\":[1]}"}],"structuredContent":{"closed":[1]},"isError":false}'
+              ;;
+            *)
+              printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" '{"content":[{"type":"text","text":"{\"tab\":1}"}],"structuredContent":{"tab":1},"isError":false}'
+              ;;
+          esac
+          ;;
+        *'"name":"execute"'*)
+          printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" '{"content":[{"type":"text","text":"tab: 1\n\nGOVBR:{\"o\":\"sign_in\"}"}],"isError":false}'
+          ;;
+      esac
+      ;;
+  esac
+done
+"#;
+
+fn synthetic_pdf(name: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("automation-stdio-pdfs");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(name);
+    let body = "BT /F1 12 Tf 50 750 Td (CNIS) Tj ET\nBT /F1 12 Tf 50 730 Td (Extrato Previdenciario) Tj ET\n";
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [4 0 R] /Count 1 >>".to_string(),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R >>".to_string(),
+        format!("<< /Length {} >>\nstream\n{body}endstream", body.len()),
+    ];
+    let mut pdf = String::from("%PDF-1.4\n");
+    let mut offsets = Vec::new();
+    for (i, object) in objects.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf += &format!("{} 0 obj\n{object}\nendobj\n", i + 1);
+    }
+    let xref = pdf.len();
+    pdf += &format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1);
+    for offset in offsets {
+        pdf += &format!("{offset:010} 00000 n \n");
+    }
+    pdf += &format!(
+        "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+        objects.len() + 1
+    );
+    std::fs::write(&path, pdf).unwrap();
+    path
+}
+
+struct FakeBrowseRig {
+    bin_dir: PathBuf,
+    state_dir: PathBuf,
+}
+
+impl FakeBrowseRig {
+    fn new(name: &str, with_browse: bool) -> Self {
+        let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join("automation-stdio")
+            .join(name);
+        let _ = std::fs::remove_dir_all(&root);
+        let bin_dir = root.join("bin");
+        let state_dir = root.join("state");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+        if with_browse {
+            let browse_path = bin_dir.join("browse");
+            std::fs::write(&browse_path, FAKE_BROWSE_SH).unwrap();
+            std::fs::set_permissions(&browse_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        Self { bin_dir, state_dir }
+    }
+
+    fn rpc_calls(&self) -> Vec<Value> {
+        let path = self.state_dir.join("rpc.jsonl");
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return Vec::new();
+        };
+        raw.lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).expect("valid JSON-RPC request in rpc.jsonl"))
+            .collect()
+    }
+
+    fn tool_calls(&self, tool: &str, action: &str) -> Vec<Value> {
+        self.rpc_calls()
+            .into_iter()
+            .filter(|msg| {
+                msg["method"] == "tools/call"
+                    && msg["params"]["name"] == tool
+                    && msg["params"]["arguments"]["action"] == action
+            })
+            .map(|msg| msg["params"]["arguments"].clone())
+            .collect()
+    }
+}
+
+struct Wire {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    lines: Receiver<String>,
+    stderr: Option<JoinHandle<Vec<u8>>>,
+    next_id: u64,
+}
+
+impl Wire {
+    fn spawn(args: &[&str], rig: Option<&FakeBrowseRig>, extra_env: &[(&str, &str)]) -> Self {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_govbr-mcp"));
+        command
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(rig) = rig {
+            command
+                .env("PATH", &rig.bin_dir)
+                .env("GOVBR_FAKE_BROWSE_STATE", &rig.state_dir);
+        }
+        for (k, v) in extra_env {
+            command.env(k, v);
+        }
+        let mut child = command.spawn().unwrap();
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take().unwrap();
+        let mut stderr = child.stderr.take().unwrap();
+        let (tx, lines) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                let Ok(line) = line else { break };
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let stderr = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stderr.read_to_end(&mut buf);
+            buf
+        });
+        Self {
+            child,
+            stdin,
+            lines,
+            stderr: Some(stderr),
+            next_id: 1,
+        }
+    }
+
+    fn send(&mut self, message: Value) {
+        let stdin = self.stdin.as_mut().expect("stdin is open");
+        writeln!(stdin, "{message}").unwrap();
+        stdin.flush().unwrap();
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> Value {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.send(json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }));
+        let deadline = Instant::now() + REPLY;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let line = self
+                .lines
+                .recv_timeout(left)
+                .unwrap_or_else(|_| panic!("no response to {method}"));
+            let msg: Value = serde_json::from_str(&line).expect("stdout line is JSON");
+            if msg["id"] == json!(id) {
+                return msg;
+            }
+        }
+    }
+
+    fn initialize(&mut self) -> Value {
+        let init = self.request(
+            "initialize",
+            json!({
+                "protocolVersion": PROTOCOL,
+                "capabilities": {},
+                "clientInfo": { "name": "automation-stdio-test", "version": "0" }
+            }),
+        );
+        self.send(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+        init
+    }
+
+    fn tools(&mut self) -> Vec<Value> {
+        self.request("tools/list", json!({}))["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .clone()
+    }
+
+    fn call(&mut self, name: &str, arguments: Value) -> Value {
+        self.request(
+            "tools/call",
+            json!({ "name": name, "arguments": arguments }),
+        )
+    }
+
+    fn tool(&mut self, name: &str, arguments: Value) -> Value {
+        let reply = self.call(name, arguments.clone());
+        assert!(
+            reply.get("error").is_none() && reply["result"]["isError"] != json!(true),
+            "{name} {arguments} failed: {reply}"
+        );
+        reply["result"]["structuredContent"].clone()
+    }
+
+    fn rejected(&mut self, name: &str, arguments: Value) -> bool {
+        let reply = self.call(name, arguments);
+        reply.get("error").is_some() || reply["result"]["isError"] == json!(true)
+    }
+
+    fn finish(mut self) -> (Option<i32>, Vec<u8>) {
+        drop(self.stdin.take());
+        while self.lines.recv_timeout(REPLY).is_ok() {}
+        let code = self.child.wait().unwrap().code();
+        let stderr = self.stderr.take().unwrap().join().unwrap();
+        (code, stderr)
+    }
+}
+
+impl Drop for Wire {
+    fn drop(&mut self) {
+        drop(self.stdin.take());
+        let until = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < until {
+            if matches!(self.child.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn without_automate_flag_hides_and_refuses_cnis_automation() {
+    let pdf = synthetic_pdf("no-auto.pdf");
+    let pdf_arg = pdf.to_str().unwrap();
+    let modes: [Vec<&str>; 4] = [
+        vec![],
+        vec!["--browse"],
+        vec!["--cnis-pdf", pdf_arg],
+        vec!["--pick-cnis"],
+    ];
+    for args in modes {
+        let mut wire = Wire::spawn(&args, None, &[]);
+        let init = wire.initialize();
+        let instructions = init["result"]["instructions"].as_str().unwrap();
+        assert!(
+            !instructions.contains("cnis_automation"),
+            "{args:?} instructions leaked cnis_automation: {instructions}"
+        );
+
+        let names: Vec<String> = wire
+            .tools()
+            .into_iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect();
+        assert!(
+            !names.iter().any(|n| n == "cnis_automation"),
+            "{args:?} listed cnis_automation: {names:?}"
+        );
+
+        assert!(
+            wire.rejected("cnis_automation", json!({ "action": "status" })),
+            "{args:?} accepted cnis_automation without --automate-cnis"
+        );
+        let (code, _) = wire.finish();
+        assert_eq!(code, Some(0), "{args:?}");
+    }
+}
+
+#[test]
+fn with_automate_flag_exposes_tool_and_instructions_in_all_combos() {
+    let pdf = synthetic_pdf("with-auto.pdf");
+    let pdf_arg = pdf.to_str().unwrap();
+    let base_plus = [
+        "cnis_automation",
+        "guide_cnis",
+        "open_service",
+        "search_services",
+    ];
+    let all_plus = [
+        "cnis_automation",
+        "cnis_summary",
+        "guide_cnis",
+        "open_service",
+        "search_services",
+    ];
+    let modes: [(Vec<&str>, &[&str]); 4] = [
+        (vec!["--automate-cnis"], &base_plus),
+        (vec!["--browse", "--automate-cnis"], &base_plus),
+        (vec!["--automate-cnis", "--cnis-pdf", pdf_arg], &all_plus),
+        (vec!["--automate-cnis", "--pick-cnis"], &all_plus),
+    ];
+    for (args, expected) in modes {
+        let mut wire = Wire::spawn(&args, None, &[]);
+        let init = wire.initialize();
+        let instructions = init["result"]["instructions"].as_str().unwrap();
+        assert!(
+            instructions.contains("cnis_automation"),
+            "{args:?} instructions missing cnis_automation: {instructions}"
+        );
+        assert!(
+            instructions.contains("choice_required"),
+            "{args:?} instructions missing choice_required guidance: {instructions}"
+        );
+
+        let tools = wire.tools();
+        let mut names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+        names.sort();
+        assert_eq!(names, expected, "{args:?}");
+
+        let auto_tool = tools
+            .iter()
+            .find(|t| t["name"] == "cnis_automation")
+            .unwrap();
+        assert_eq!(
+            auto_tool["inputSchema"]["additionalProperties"],
+            json!(false)
+        );
+        let (code, _) = wire.finish();
+        assert_eq!(code, Some(0), "{args:?}");
+    }
+}
+
+#[test]
+fn schema_rejects_unknown_fields_actions_and_choices() {
+    let rig = FakeBrowseRig::new("schema-reject", false);
+    let mut wire = Wire::spawn(&["--automate-cnis"], Some(&rig), &[]);
+    wire.initialize();
+
+    let tools = wire.tools();
+    let auto_tool = tools
+        .iter()
+        .find(|t| t["name"] == "cnis_automation")
+        .unwrap();
+    assert_eq!(
+        auto_tool["inputSchema"]["additionalProperties"],
+        json!(false)
+    );
+    assert_eq!(auto_tool["inputSchema"]["required"], json!(["action"]));
+
+    let invalid_inputs = [
+        json!({}),
+        json!({ "action": "start", "url": "https://example.com" }),
+        json!({ "action": "start", "selector": "#btn" }),
+        json!({ "action": "start", "script": "return 1" }),
+        json!({ "action": "start", "tab": 1 }),
+        json!({ "action": "start", "path": "/tmp/cnis.pdf" }),
+        json!({ "action": "eval" }),
+        json!({ "action": "goto" }),
+        json!({ "action": "download", "choice": "unknown_extract" }),
+        json!({ "action": "download", "choice": "all" }),
+    ];
+    for args in invalid_inputs {
+        assert!(
+            wire.rejected("cnis_automation", args.clone()),
+            "accepted invalid input: {args}"
+        );
+    }
+    let (code, _) = wire.finish();
+    assert_eq!(code, Some(0));
+}
+
+#[test]
+fn cli_rejects_duplicate_and_ambiguous_automate_flags_with_usage_exit_2() {
+    let cases: [&[&str]; 4] = [
+        &["--automate-cnis", "--automate-cnis"],
+        &["--cnis-pdf", "--automate-cnis"],
+        &["--automate-cnis", "--cnis-pdf"],
+        &["--pick-cnis", "--automate-cnis", "--pick-cnis"],
+    ];
+    for args in cases {
+        let out: Output = std::process::Command::new(env!("CARGO_BIN_EXE_govbr-mcp"))
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?} wrote to stdout");
+        assert_eq!(String::from_utf8_lossy(&out.stderr), USAGE, "{args:?}");
+    }
+}
+
+#[test]
+fn missing_browse_on_path_returns_browser_unavailable() {
+    let rig = FakeBrowseRig::new("missing-browse", false);
+    let mut wire = Wire::spawn(&["--automate-cnis"], Some(&rig), &[]);
+    wire.initialize();
+
+    let res = wire.tool("cnis_automation", json!({ "action": "start" }));
+    assert_eq!(res["status"], "browser_unavailable");
+    assert_eq!(res["screen"], "none");
+    assert_eq!(res["download"], "none");
+    assert_eq!(res["acted"], false);
+
+    let (code, _) = wire.finish();
+    assert_eq!(code, Some(0));
+}
+
+#[test]
+fn pre_start_actions_and_validation_do_not_spawn_browse() {
+    let rig = FakeBrowseRig::new("pre-start", false);
+    let mut wire = Wire::spawn(&["--automate-cnis"], Some(&rig), &[]);
+    wire.initialize();
+
+    let status = wire.tool("cnis_automation", json!({ "action": "status" }));
+    assert_eq!(status["status"], "not_started");
+    assert_eq!(status["screen"], "none");
+    assert_eq!(status["download"], "none");
+    assert_eq!(status["acted"], false);
+
+    let resume = wire.tool("cnis_automation", json!({ "action": "resume" }));
+    assert_eq!(resume["status"], "not_started");
+    assert_eq!(resume["acted"], false);
+
+    let dl_valid = wire.tool(
+        "cnis_automation",
+        json!({ "action": "download", "choice": "vinculos_contribuicoes" }),
+    );
+    assert_eq!(dl_valid["status"], "not_started");
+    assert_eq!(dl_valid["acted"], false);
+
+    for invalid_req in [
+        json!({ "action": "download" }),
+        json!({ "action": "start", "choice": "vinculos_contribuicoes" }),
+        json!({ "action": "status", "salary_confirmed": true }),
+        json!({ "action": "download", "choice": "vinculos_contribuicoes", "salary_confirmed": true }),
+    ] {
+        let res = wire.tool("cnis_automation", invalid_req.clone());
+        assert_eq!(res["status"], "invalid_request", "{invalid_req}");
+        assert_eq!(res["acted"], false, "{invalid_req}");
+    }
+
+    let salary = wire.tool(
+        "cnis_automation",
+        json!({
+            "action": "download",
+            "choice": "vinculos_contribuicoes_remuneracoes",
+            "salary_confirmed": false
+        }),
+    );
+    assert_eq!(salary["status"], "salary_confirmation_required");
+    assert_eq!(salary["acted"], false);
+
+    let stop = wire.tool("cnis_automation", json!({ "action": "stop" }));
+    assert_eq!(stop["status"], "stopped");
+    assert_eq!(stop["acted"], false);
+
+    let (code, _) = wire.finish();
+    assert_eq!(code, Some(0));
+}
+
+#[cfg(not(feature = "e2e-portal"))]
+#[test]
+fn default_build_ignores_e2e_portal_port_and_shutdown_closes_tab_group() {
+    let rig = FakeBrowseRig::new("ignore-e2e-port", true);
+    let mut wire = Wire::spawn(
+        &["--automate-cnis"],
+        Some(&rig),
+        &[("GOVBR_MCP_E2E_PORTAL_PORT", "54321")],
+    );
+    wire.initialize();
+
+    let start = wire.tool("cnis_automation", json!({ "action": "start" }));
+    assert_eq!(start["status"], "sign_in_required");
+    assert_eq!(start["screen"], "sign_in");
+    assert_eq!(start["acted"], true);
+
+    let (code, stderr) = wire.finish();
+    assert_eq!(code, Some(0));
+    assert!(
+        stderr.is_empty(),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&stderr)
+    );
+
+    let new_calls = rig.tool_calls("tabs", "new");
+    assert_eq!(
+        new_calls.len(),
+        1,
+        "expected 1 tabs new call: {new_calls:?}"
+    );
+    assert_eq!(new_calls[0]["url"], "https://meu.inss.gov.br/");
+    assert_eq!(
+        new_calls[0]["allowedOrigins"],
+        json!(["https://meu.inss.gov.br", "https://sso.acesso.gov.br"])
+    );
+    assert_ne!(new_calls[0]["url"], "http://127.0.0.1:54321/");
+    let group = new_calls[0]["group"]
+        .as_str()
+        .expect("tabs new sets group")
+        .to_string();
+    assert_eq!(new_calls[0]["id"], group);
+
+    let close_calls = rig.tool_calls("tabs", "close");
+    assert_eq!(
+        close_calls.len(),
+        1,
+        "expected shutdown to call tabs close: {close_calls:?}"
+    );
+    assert_eq!(close_calls[0]["group"], group);
+}
+
+#[test]
+fn shutdown_closes_tab_group_after_start() {
+    let rig = FakeBrowseRig::new("shutdown-closes", true);
+    let mut wire = Wire::spawn(&["--automate-cnis"], Some(&rig), &[]);
+    wire.initialize();
+
+    let start = wire.tool("cnis_automation", json!({ "action": "start" }));
+    assert_eq!(start["status"], "sign_in_required");
+    assert_eq!(start["acted"], true);
+
+    let (code, stderr) = wire.finish();
+    assert_eq!(code, Some(0));
+    assert!(
+        stderr.is_empty(),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&stderr)
+    );
+
+    let new_calls = rig.tool_calls("tabs", "new");
+    assert_eq!(new_calls.len(), 1);
+    let group = new_calls[0]["group"].as_str().unwrap();
+
+    let close_calls = rig.tool_calls("tabs", "close");
+    assert_eq!(close_calls.len(), 1);
+    assert_eq!(close_calls[0]["group"], group);
+}

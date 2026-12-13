@@ -6,6 +6,9 @@ use rmcp::{Json, RoleServer, ServerHandler, tool, tool_handler, tool_router};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::automation::{
+    Automation, AutomationParams, AutomationResult, DownloadState, Screen, Status, message,
+};
 use crate::browse;
 use crate::catalog::{self, Service, ServiceId};
 use crate::cnis::{self, CnisStep, StepGuide};
@@ -97,6 +100,7 @@ pub enum CnisPdf {
 pub struct GovBr {
     browse: bool,
     cnis_pdf: CnisPdf,
+    automation: Option<Automation>,
     tool_router: ToolRouter<Self>,
 }
 
@@ -104,6 +108,15 @@ pub struct GovBr {
 impl GovBr {
     /// Picker mode turns cnis_pick into cnis_summary, with the picker description.
     pub fn new(browse: bool, cnis_pdf: CnisPdf) -> Self {
+        Self::with_automation(browse, cnis_pdf, None)
+    }
+
+    /// Like `new`, plus optional `--automate-cnis` browser automation (`cnis_automation`).
+    pub fn with_automation(
+        browse: bool,
+        cnis_pdf: CnisPdf,
+        automation: Option<Automation>,
+    ) -> Self {
         let mut tool_router = Self::tool_router();
         match &cnis_pdf {
             CnisPdf::Off => {
@@ -120,9 +133,13 @@ impl GovBr {
                 }
             }
         }
+        if automation.is_none() {
+            tool_router.remove_route("cnis_automation");
+        }
         Self {
             browse,
             cnis_pdf,
+            automation,
             tool_router,
         }
     }
@@ -206,7 +223,39 @@ impl GovBr {
             _ => Summary::Failed,
         }
     }
+
+    /// Automação opcional do extrato CNIS no Meu INSS via Anomaly Browse (somente com --automate-cnis). Opera apenas nas origens fixas do Meu INSS e da entrada do gov.br, em uma janela dedicada do govbr-mcp. Não aceita URL, seletor, script, aba nem caminho. Login, 2FA, captcha e consentimento ficam só com o usuário (action start, depois action resume). Na tela de escolha, pergunte ao usuário e nunca escolha por ele; a opção com remunerações exige salary_confirmed=true só após concordância expressa. Não afirma que o download foi salvo no disco; o cliente MCP deve usar tempo limite de pelo menos 120 s.
+    #[tool]
+    async fn cnis_automation(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(p): Parameters<AutomationParams>,
+    ) -> Json<AutomationResult> {
+        let result = match &self.automation {
+            Some(automation) => tokio::select! {
+                res = automation.handle(p) => res,
+                _ = ctx.ct.cancelled() => AutomationResult {
+                    status: Status::Stopped,
+                    screen: Screen::None,
+                    download: DownloadState::None,
+                    acted: false,
+                    message: message(Status::Stopped),
+                },
+            },
+            None => AutomationResult {
+                status: Status::NotStarted,
+                screen: Screen::None,
+                download: DownloadState::None,
+                acted: false,
+                message: message(Status::NotStarted),
+            },
+        };
+        Json(result)
+    }
 }
+
+const BASE_INSTRUCTIONS: &str = "Catálogo fixo de serviços do gov.br. Use search_services para achar o id: com um resultado, use open_service para o link oficial; com vários, pergunte ao usuário qual quer antes de abrir. Para o extrato CNIS, use guide_cnis a partir de login e avance só depois que o usuário confirmar. O agente nunca escolhe o tipo de extrato pelo usuário, nem diz que o download ou a conferência aconteceu, salvo se o usuário ou o resultado da ferramenta disser isso. Use cnis_summary só quando o usuário pedir a conferência opcional e a ferramenta estiver listada.";
+const AUTOMATION_INSTRUCTIONS_SUFFIX: &str = " Com cnis_automation listada, comece por action start, devolva ao usuário a entrada no gov.br e chame action resume quando ele terminar; na tela choice_required, pergunte qual extrato ele quer (nunca escolha por ele) e só então chame action download.";
 
 /// Picker-mode description of cnis_summary: the dialog text verbatim, plus when and how to call it.
 fn picker_description() -> String {
@@ -219,12 +268,11 @@ fn picker_description() -> String {
 impl ServerHandler for GovBr {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(Implementation::new(
-                "govbr-mcp",
-                env!("CARGO_PKG_VERSION"),
-            ))
-            .with_instructions(
-                "Catálogo fixo de serviços do gov.br. Use search_services para achar o id: com um resultado, use open_service para o link oficial; com vários, pergunte ao usuário qual quer antes de abrir. Para o extrato CNIS, use guide_cnis a partir de login e avance só depois que o usuário confirmar. O agente nunca escolhe o tipo de extrato pelo usuário, nem diz que o download ou a conferência aconteceu, salvo se o usuário ou o resultado da ferramenta disser isso. Use cnis_summary só quando o usuário pedir a conferência opcional e a ferramenta estiver listada.",
-            )
+            .with_server_info(Implementation::new("govbr-mcp", env!("CARGO_PKG_VERSION")))
+            .with_instructions(if self.automation.is_some() {
+                format!("{BASE_INSTRUCTIONS}{AUTOMATION_INSTRUCTIONS_SUFFIX}")
+            } else {
+                BASE_INSTRUCTIONS.to_string()
+            })
     }
 }

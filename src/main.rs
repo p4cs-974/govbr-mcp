@@ -1,13 +1,15 @@
 use std::path::PathBuf;
 
 use govbr_mcp::{
+    automation::Automation,
     cnis_pdf,
     picker::Picker,
     server::{CnisPdf, GovBr},
 };
 use rmcp::{ServiceExt, transport::stdio};
 
-const USAGE: &str = "uso: govbr-mcp [--browse] [--cnis-pdf CAMINHO | --pick-cnis]";
+const USAGE: &str =
+    "uso: govbr-mcp [--browse] [--automate-cnis] [--cnis-pdf CAMINHO | --pick-cnis]";
 
 /// The operator's choice for the CNIS PDF check. The two flags exclude each other.
 enum PdfSource {
@@ -18,11 +20,13 @@ enum PdfSource {
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let mut browse = false;
+    let mut automate_cnis = false;
     let mut source: Option<PdfSource> = None;
     let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--browse") if !browse => browse = true,
+            Some("--automate-cnis") if !automate_cnis => automate_cnis = true,
             // A value starting with "--" is another flag, not a path; use ./-- to name such a file.
             Some("--cnis-pdf") if source.is_none() => match args.next() {
                 Some(path) if !path.as_encoded_bytes().starts_with(b"--") => {
@@ -40,10 +44,17 @@ async fn main() {
         Some(PdfSource::File(path)) => CnisPdf::Preloaded(cnis_pdf::summarize(&path).await),
         Some(PdfSource::Pick) => CnisPdf::Picker(Picker::new()),
     };
-    let Ok(service) = GovBr::new(browse, cnis_pdf).serve(stdio()).await else {
+    let automation = automate_cnis.then(Automation::new);
+    let Ok(service) = GovBr::with_automation(browse, cnis_pdf, automation.clone())
+        .serve(stdio())
+        .await
+    else {
         std::process::exit(1);
     };
     let _ = service.waiting().await;
+    if let Some(automation) = automation {
+        automation.shutdown().await;
+    }
 }
 
 fn usage() -> ! {

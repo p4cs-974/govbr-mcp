@@ -1,0 +1,821 @@
+//! Automação opcional da jornada CNIS no Meu INSS, ativada por `--automate-cnis`.
+//!
+//! O motor (`Automation`) guarda uma sessão por processo e dirige o navegador só
+//! pelo trait `Driver`. Os scripts fixos ficam em `scripts`; o cliente do Browse em `browser`.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use tokio::sync::Mutex;
+
+mod browser;
+mod scripts;
+#[cfg(test)]
+mod tests;
+
+use browser::BrowseDriver;
+use scripts::{ClickOutcome, Counts, Destinations, Observation, Origin, Script, Target};
+
+/// Ação pedida ao `cnis_automation`.
+#[derive(Deserialize, JsonSchema, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Action {
+    /// Abre o Meu INSS na janela do govbr-mcp e avança até onde for possível.
+    Start,
+    /// Continua a partir da tela atual, depois de o usuário entrar ou conferir algo.
+    Resume,
+    /// Clica na opção de extrato escolhida pelo usuário. Exige choice.
+    Download,
+    /// Mostra a última situação conhecida, sem tocar no navegador.
+    Status,
+    /// Fecha a aba aberta pelo govbr-mcp e encerra a sessão.
+    Stop,
+}
+
+/// Opção do extrato CNIS escolhida pelo usuário. Nunca escolha por ele.
+#[derive(Deserialize, JsonSchema, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Choice {
+    /// “Vínculos e contribuições”.
+    VinculosContribuicoes,
+    /// “Vínculos, contribuições e remunerações” (inclui valores de salário).
+    VinculosContribuicoesRemuneracoes,
+    /// “Contribuições por Ano Civil (a partir de 11/2019)”.
+    ContribuicoesAnoCivil,
+}
+
+/// Parâmetros do `cnis_automation`. Nenhum campo aceita URL, seletor, script, aba ou caminho.
+#[derive(Deserialize, JsonSchema, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct AutomationParams {
+    /// Ação: start, resume, download, status ou stop. Comece por start.
+    pub action: Action,
+    /// Opção de extrato escolhida pelo usuário. Só vale com action download.
+    #[serde(default)]
+    pub choice: Option<Choice>,
+    /// Use true somente se o usuário concordou em baixar valores de salário. Só vale com a opção de remunerações.
+    #[serde(default)]
+    pub salary_confirmed: bool,
+}
+
+/// Resposta do `cnis_automation`.
+#[derive(Serialize, JsonSchema, Debug, PartialEq, Eq)]
+pub struct AutomationResult {
+    /// Situação desta chamada.
+    pub status: Status,
+    /// Última classe de tela observada nesta sessão.
+    pub screen: Screen,
+    /// Situação do download nesta sessão.
+    pub download: DownloadState,
+    /// true somente se esta chamada clicou, digitou, abriu ou fechou algo no navegador.
+    pub acted: bool,
+    /// Texto fixo em português, escolhido só pela situação. Nunca contém dados da página.
+    pub message: &'static str,
+}
+
+/// Classe da última tela observada.
+#[derive(Serialize, JsonSchema, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Screen {
+    /// Nenhuma tela observada nesta sessão.
+    None,
+    /// Página de entrada do gov.br.
+    SignIn,
+    /// Entrada do gov.br a partir do portal.
+    PortalSignIn,
+    /// Página inicial do Meu INSS.
+    Home,
+    /// Página do extrato CNIS.
+    Cnis,
+    /// Tela com as três opções de extrato.
+    Choices,
+    /// Aba em branco.
+    Blank,
+    /// Origem fora da lista permitida.
+    Untrusted,
+    /// Página do portal que não bate com nenhuma tela conhecida.
+    Unknown,
+}
+
+/// Situação do download nesta sessão. É sticky: não volta a none depois de pedido.
+#[derive(Serialize, JsonSchema, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DownloadState {
+    /// Nenhum download pedido nesta sessão.
+    None,
+    /// Clicamos na opção, mas não vimos o download acontecer.
+    RequestedUnverified,
+    /// O navegador informou um download.
+    Observed,
+}
+
+/// Situação de cada chamada. Cada valor tem uma mensagem fixa em `message`.
+#[derive(Serialize, JsonSchema, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    /// resume ou download sem sessão.
+    NotStarted,
+    /// Browse ausente, relay ou navegador desconectado, ou falha ao iniciar.
+    BrowserUnavailable,
+    /// Outra chamada do cnis_automation está em andamento.
+    Busy,
+    /// Parâmetros inválidos. Nada foi feito no navegador.
+    InvalidRequest,
+    /// Login necessário: o usuário entra na aba aberta e depois chama resume.
+    SignInRequired,
+    /// A sessão do Meu INSS expirou: o usuário entra de novo e depois chama resume.
+    SessionExpired,
+    /// As três opções estão visíveis: o agente pergunta ao usuário e não escolhe.
+    ChoiceRequired,
+    /// Opção com remunerações sem salary_confirmed=true. Nada foi clicado.
+    SalaryConfirmationRequired,
+    /// Download pedido, mas a tela de escolha não está aberta agora. Nada foi clicado.
+    ChoiceNotReady,
+    /// Clicamos na opção e o Browse informou um download.
+    DownloadObserved,
+    /// Clicamos na opção, mas não vimos o download dentro do prazo.
+    DownloadRequestedUnverified,
+    /// Um download já foi pedido nesta sessão. Nada foi clicado.
+    DownloadAlreadyRequested,
+    /// Um controle necessário aparece mais de uma vez, ou mudou entre a checagem e o clique.
+    AmbiguousControl,
+    /// Tela desconhecida, conjunto parcial de opções ou limite de passos atingido.
+    UnrecognizedScreen,
+    /// A aba saiu das origens permitidas.
+    UntrustedOrigin,
+    /// A aba aberta pelo govbr-mcp foi fechada. A sessão foi encerrada.
+    TabLost,
+    /// Uma operação no navegador excedeu o prazo. A sessão continua.
+    TimedOut,
+    /// Outro erro do navegador. A sessão continua.
+    Failed,
+    /// Automação encerrada. Repetir stop não faz nada.
+    Stopped,
+}
+
+/// Mensagem fixa de cada situação. Diz ao agente o que contar ao usuário e o próximo passo.
+pub fn message(status: Status) -> &'static str {
+    match status {
+        Status::NotStarted => {
+            "A automação ainda não começou. Chame cnis_automation com action start para abrir o Meu INSS na janela do govbr-mcp."
+        }
+        Status::BrowserUnavailable => {
+            "Não foi possível usar o navegador para a automação. Peça ao usuário para conferir se o Anomaly Browse está instalado e conectado; depois chame action start de novo."
+        }
+        Status::Busy => {
+            "Outra chamada da automação ainda está em andamento. Espere um pouco e chame action status para ver em que etapa ela está. Não repita cliques."
+        }
+        Status::InvalidRequest => {
+            "Pedido inválido: choice só vale com action download, e download exige choice; salary_confirmed só vale com a opção de remunerações. Corrija os parâmetros. Nada foi clicado."
+        }
+        Status::SignInRequired => {
+            "Entre com a sua conta gov.br na janela do Meu INSS aberta pelo govbr-mcp. Senha, código, captcha e consentimento ficam só com você: o govbr-mcp não lê essa tela. Quando terminar, chame cnis_automation com action resume."
+        }
+        Status::SessionExpired => {
+            "A sessão do Meu INSS expirou. Peça ao usuário para entrar de novo com a conta gov.br na janela aberta pelo govbr-mcp. Quando ele terminar, chame cnis_automation com action resume."
+        }
+        Status::ChoiceRequired => {
+            "Chegou à tela de escolha do extrato CNIS, com três opções: “Vínculos e contribuições” (vinculos_contribuicoes); “Vínculos, contribuições e remunerações”, que inclui valores de salário (vinculos_contribuicoes_remuneracoes); e “Contribuições por Ano Civil (a partir de 11/2019)” (contribuicoes_ano_civil). Pergunte ao usuário qual quer. Nunca escolha por ele. Depois chame action download com a choice dele. Para a opção de remunerações, passe salary_confirmed=true somente se ele concordou expressamente em baixar os valores de salário."
+        }
+        Status::SalaryConfirmationRequired => {
+            "A opção de remunerações inclui valores de salário. Nada foi clicado. Confirme com o usuário se ele concorda em baixar esses valores; só então chame action download de novo com salary_confirmed=true."
+        }
+        Status::ChoiceNotReady => {
+            "A tela de escolha do extrato não está aberta agora. Nada foi clicado. Chame cnis_automation com action resume para chegar até ela e, depois, action download."
+        }
+        Status::DownloadObserved => {
+            "O navegador informou um download depois do clique na opção escolhida. Isso não prova que o arquivo foi salvo, nem de onde veio, quem é o titular ou se é autêntico. Diga isso ao usuário. Se cnis_summary estiver disponível, ele pode ser usado como conferência opcional do PDF."
+        }
+        Status::DownloadRequestedUnverified => {
+            "O govbr-mcp clicou na opção escolhida, mas não viu o download acontecer. Peça ao usuário para conferir os downloads do navegador. Não diga que o download foi concluído. Não tente de novo automaticamente."
+        }
+        Status::DownloadAlreadyRequested => {
+            "Um download já foi pedido nesta sessão. Nada foi clicado de novo. Peça ao usuário para conferir os downloads do navegador; não peça outro download."
+        }
+        Status::AmbiguousControl => {
+            "Um controle necessário aparece mais de uma vez na página, ou mudou durante a verificação. O govbr-mcp não clicou nesse controle. Chame cnis_automation com action status; se persistir, peça ao usuário para seguir manualmente na janela aberta pelo govbr-mcp."
+        }
+        Status::UnrecognizedScreen => {
+            "A página do Meu INSS não é uma das telas conhecidas, ou o govbr-mcp atingiu o limite de passos. Peça ao usuário para conferir a janela aberta pelo govbr-mcp e seguir manualmente, se precisar. Não tente adivinhar a próxima tela."
+        }
+        Status::UntrustedOrigin => {
+            "A janela saiu das páginas permitidas (Meu INSS e entrada do gov.br), então o govbr-mcp parou de agir. Peça ao usuário para conferir a janela aberta pelo govbr-mcp. Não chame resume automaticamente."
+        }
+        Status::TabLost => {
+            "A janela aberta pelo govbr-mcp foi fechada e a sessão foi encerrada. Para recomeçar, chame cnis_automation com action start."
+        }
+        Status::TimedOut => {
+            "Uma operação no navegador demorou demais. A sessão continua aberta. Chame cnis_automation com action status antes de qualquer nova ação."
+        }
+        Status::Failed => {
+            "O navegador devolveu um erro inesperado. A sessão continua aberta. Chame cnis_automation com action status; se o erro voltar, peça ao usuário para conferir o navegador e, se preciso, chame action stop e depois action start."
+        }
+        Status::Stopped => {
+            "A automação foi encerrada e a janela aberta pelo govbr-mcp foi fechada. Para usar de novo, chame cnis_automation com action start."
+        }
+    }
+}
+
+/// Erro de um comando ao navegador, sem nenhum dado da página.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DriveError {
+    /// Browse ausente, relay desconectado ou falha ao iniciar.
+    Unavailable,
+    /// A aba aberta pelo govbr-mcp não existe mais.
+    TabLost,
+    /// O comando excedeu o prazo.
+    Timeout,
+    /// Erro de protocolo ou resposta fora do formato esperado.
+    Protocol,
+}
+
+/// Resultado de um script: apenas o valor `GOVBR:` e a flag de desvio de origem.
+pub(crate) struct RunOutput {
+    pub value: serde_json::Value,
+    pub drift_blocked: bool,
+}
+
+/// Costura entre o motor e o navegador. Os testes usam um driver falso.
+pub(crate) trait Driver: Send + 'static {
+    /// Abre (ou reaproveita, com o mesmo id) a única aba no endereço de entrada, limitada às origens `allowed`.
+    fn open(
+        &mut self,
+        entry_url: &str,
+        allowed: &[String],
+    ) -> impl Future<Output = Result<(), DriveError>> + Send;
+
+    /// Roda um script fixo na nossa aba e devolve só o valor `GOVBR:` e a flag de desvio.
+    fn run(
+        &mut self,
+        script: &Script,
+    ) -> impl Future<Output = Result<RunOutput, DriveError>> + Send;
+
+    /// Fecha a nossa aba, em melhor esforço e com prazo.
+    fn close(&mut self) -> impl Future<Output = ()> + Send;
+}
+
+/// Constrói um driver novo. Em produção abre o `browse mcp`; nos testes, um falso.
+pub(crate) type Launch<D> =
+    Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Result<D, DriveError>> + Send>> + Send + Sync>;
+
+const MAX_RESUME_STEPS: usize = 6;
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
+
+struct Session<D> {
+    driver: D,
+    authenticated_seen: bool,
+    screen: Screen,
+    download: DownloadState,
+    last_status: Status,
+}
+
+pub(crate) struct Engine<D> {
+    state: Arc<Mutex<Option<Session<D>>>>,
+    launch: Launch<D>,
+    destinations: Arc<Destinations>,
+}
+
+impl<D> Clone for Engine<D> {
+    fn clone(&self) -> Self {
+        Self {
+            state: Arc::clone(&self.state),
+            launch: Arc::clone(&self.launch),
+            destinations: Arc::clone(&self.destinations),
+        }
+    }
+}
+
+impl<D: Driver> Engine<D> {
+    pub(crate) fn new(launch: Launch<D>, destinations: Destinations) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(None)),
+            launch,
+            destinations: Arc::new(destinations),
+        }
+    }
+
+    pub(crate) async fn handle(&self, p: AutomationParams) -> AutomationResult {
+        let Ok(mut guard) = self.state.try_lock() else {
+            return result(Status::Busy, Screen::None, DownloadState::None, false);
+        };
+
+        let (cur_screen, cur_download) = match guard.as_ref() {
+            Some(s) => (s.screen, s.download),
+            None => (Screen::None, DownloadState::None),
+        };
+
+        if let Some(invalid) = validate_params(&p, cur_screen, cur_download) {
+            return invalid;
+        }
+
+        match p.action {
+            Action::Status => match guard.as_ref() {
+                None => result(Status::NotStarted, Screen::None, DownloadState::None, false),
+                Some(s) => result(s.last_status, s.screen, s.download, false),
+            },
+            Action::Stop => {
+                if let Some(mut session) = guard.take() {
+                    let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, session.driver.close()).await;
+                    drop(session);
+                    result(Status::Stopped, Screen::None, DownloadState::None, true)
+                } else {
+                    result(Status::Stopped, Screen::None, DownloadState::None, false)
+                }
+            }
+            Action::Start => self.handle_start(&mut guard).await,
+            Action::Resume => {
+                if guard.is_none() {
+                    return result(Status::NotStarted, Screen::None, DownloadState::None, false);
+                }
+                self.run_resume(&mut guard, false).await
+            }
+            Action::Download => {
+                let choice = p.choice.expect("validated Some(choice) for Download");
+                self.handle_download(&mut guard, choice).await
+            }
+        }
+    }
+
+    pub(crate) async fn shutdown(&self) {
+        let deadline = tokio::time::Instant::now() + SHUTDOWN_TIMEOUT;
+        let Ok(mut guard) = tokio::time::timeout_at(deadline, self.state.lock()).await else {
+            return;
+        };
+        if let Some(mut session) = guard.take() {
+            let _ = tokio::time::timeout_at(deadline, session.driver.close()).await;
+            drop(session);
+        }
+    }
+
+    async fn handle_start(&self, slot: &mut Option<Session<D>>) -> AutomationResult {
+        if slot.is_some() {
+            return self.run_resume(slot, false).await;
+        }
+
+        let Ok(driver) = (self.launch)().await else {
+            return result(
+                Status::BrowserUnavailable,
+                Screen::None,
+                DownloadState::None,
+                false,
+            );
+        };
+
+        let allowed = self.destinations.allowed_origins();
+
+        *slot = Some(Session {
+            driver,
+            authenticated_seen: false,
+            screen: Screen::None,
+            download: DownloadState::None,
+            last_status: Status::Failed,
+        });
+
+        let open_res = slot
+            .as_mut()
+            .expect("session just stored")
+            .driver
+            .open(&self.destinations.entry_url, &allowed)
+            .await;
+
+        match open_res {
+            Ok(()) => self.run_resume(slot, true).await,
+            Err(DriveError::Unavailable) => {
+                *slot = None;
+                result(
+                    Status::BrowserUnavailable,
+                    Screen::None,
+                    DownloadState::None,
+                    false,
+                )
+            }
+            Err(DriveError::TabLost) => {
+                *slot = None;
+                result(Status::TabLost, Screen::None, DownloadState::None, false)
+            }
+            Err(DriveError::Timeout) => {
+                let session = slot.as_mut().expect("session kept on timeout");
+                finish_session(session, Status::TimedOut, false)
+            }
+            Err(DriveError::Protocol) => {
+                let session = slot.as_mut().expect("session kept on protocol error");
+                finish_session(session, Status::Failed, false)
+            }
+        }
+    }
+
+    async fn run_resume(
+        &self,
+        slot: &mut Option<Session<D>>,
+        initial_acted: bool,
+    ) -> AutomationResult {
+        let mut acted = initial_acted;
+        let mut searched_this_call = false;
+
+        for _ in 0..MAX_RESUME_STEPS {
+            let obs_res = slot
+                .as_mut()
+                .expect("session exists during resume")
+                .driver
+                .run(&Script::Observe)
+                .await;
+            let obs = match parse_observe_output(slot, obs_res, acted) {
+                Ok(obs) => obs,
+                Err(res) => return res,
+            };
+
+            let session = slot.as_mut().expect("session exists");
+            if let Some(res) = map_non_portal(session, obs.origin, acted) {
+                return res;
+            }
+
+            let c = obs.counts;
+            let next_script = match classify_portal_for_resume(session, c, &mut searched_this_call)
+            {
+                ResumeStep::Stop(status) => return finish_session(session, status, acted),
+                ResumeStep::Run(script) => script,
+            };
+
+            let click_res = slot
+                .as_mut()
+                .expect("session exists")
+                .driver
+                .run(&next_script)
+                .await;
+            let click_out = match click_res {
+                Ok(out) => out,
+                Err(err) => return handle_driver_error(slot, err, acted),
+            };
+            if click_out.drift_blocked {
+                if matches!(
+                    scripts::parse_click(&click_out.value),
+                    Some(ClickOutcome::Clicked { .. })
+                ) {
+                    acted = true;
+                }
+                let session = slot.as_mut().expect("session exists");
+                session.screen = Screen::Untrusted;
+                return finish_session(session, Status::UntrustedOrigin, acted);
+            }
+            let Some(outcome) = scripts::parse_click(&click_out.value) else {
+                let session = slot.as_mut().expect("session exists");
+                return finish_session(session, Status::Failed, acted);
+            };
+            match outcome {
+                ClickOutcome::Clicked { .. } => {
+                    acted = true;
+                }
+                ClickOutcome::NotUnique(_) => {
+                    let session = slot.as_mut().expect("session exists");
+                    return finish_session(session, Status::AmbiguousControl, acted);
+                }
+                ClickOutcome::WrongOrigin => {}
+            }
+        }
+
+        let session = slot.as_mut().expect("session exists");
+        finish_session(session, Status::UnrecognizedScreen, acted)
+    }
+
+    async fn handle_download(
+        &self,
+        slot: &mut Option<Session<D>>,
+        choice: Choice,
+    ) -> AutomationResult {
+        let Some(session) = slot.as_mut() else {
+            return result(Status::NotStarted, Screen::None, DownloadState::None, false);
+        };
+        if session.download != DownloadState::None {
+            return result(
+                Status::DownloadAlreadyRequested,
+                session.screen,
+                session.download,
+                false,
+            );
+        }
+
+        let obs_res = session.driver.run(&Script::Observe).await;
+        let obs = match parse_observe_output(slot, obs_res, false) {
+            Ok(obs) => obs,
+            Err(res) => return res,
+        };
+        {
+            let session = slot.as_mut().expect("session exists");
+            if let Some(res) = classify_download_observation(session, obs) {
+                return res;
+            }
+            // Mark download requested BEFORE awaiting the click so request cancellation mid-flight
+            // can never permit a second click.
+            session.download = DownloadState::RequestedUnverified;
+            session.last_status = Status::DownloadRequestedUnverified;
+        }
+
+        let click_res = slot
+            .as_mut()
+            .expect("session exists")
+            .driver
+            .run(&Script::ClickChoice(choice))
+            .await;
+        let click_out = match click_res {
+            Ok(out) => out,
+            Err(err) => return handle_driver_error(slot, err, true),
+        };
+        if click_out.drift_blocked {
+            let session = slot.as_mut().expect("session exists");
+            session.screen = Screen::Untrusted;
+            return finish_session(session, Status::UntrustedOrigin, true);
+        }
+        let Some(outcome) = scripts::parse_click(&click_out.value) else {
+            let session = slot.as_mut().expect("session exists");
+            return finish_session(session, Status::Failed, true);
+        };
+
+        match outcome {
+            ClickOutcome::Clicked { download } => {
+                let session = slot.as_mut().expect("session exists");
+                let status = if download {
+                    session.download = DownloadState::Observed;
+                    Status::DownloadObserved
+                } else {
+                    session.download = DownloadState::RequestedUnverified;
+                    Status::DownloadRequestedUnverified
+                };
+                finish_session(session, status, true)
+            }
+            ClickOutcome::NotUnique(_) => {
+                let session = slot.as_mut().expect("session exists");
+                session.download = DownloadState::None;
+                finish_session(session, Status::AmbiguousControl, false)
+            }
+            ClickOutcome::WrongOrigin => {
+                let session = slot.as_mut().expect("session exists");
+                session.download = DownloadState::None;
+                let obs_res = session.driver.run(&Script::Observe).await;
+                let obs = match parse_observe_output(slot, obs_res, false) {
+                    Ok(obs) => obs,
+                    Err(res) => return res,
+                };
+                let session = slot.as_mut().expect("session exists");
+                classify_download_observation(session, obs)
+                    .unwrap_or_else(|| finish_session(session, Status::ChoiceNotReady, false))
+            }
+        }
+    }
+}
+
+enum ResumeStep {
+    Stop(Status),
+    Run(Script),
+}
+
+fn validate_params(
+    p: &AutomationParams,
+    cur_screen: Screen,
+    cur_download: DownloadState,
+) -> Option<AutomationResult> {
+    match p.action {
+        Action::Download => match p.choice {
+            None => Some(result(
+                Status::InvalidRequest,
+                cur_screen,
+                cur_download,
+                false,
+            )),
+            Some(Choice::VinculosContribuicoesRemuneracoes) if !p.salary_confirmed => Some(result(
+                Status::SalaryConfirmationRequired,
+                cur_screen,
+                cur_download,
+                false,
+            )),
+            Some(c) if p.salary_confirmed && c != Choice::VinculosContribuicoesRemuneracoes => {
+                Some(result(
+                    Status::InvalidRequest,
+                    cur_screen,
+                    cur_download,
+                    false,
+                ))
+            }
+            Some(_) => None,
+        },
+        _ => {
+            if p.choice.is_some() || p.salary_confirmed {
+                Some(result(
+                    Status::InvalidRequest,
+                    cur_screen,
+                    cur_download,
+                    false,
+                ))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn parse_observe_output<D>(
+    slot: &mut Option<Session<D>>,
+    obs_res: Result<RunOutput, DriveError>,
+    acted: bool,
+) -> Result<Observation, AutomationResult> {
+    let out = obs_res.map_err(|err| handle_driver_error(slot, err, acted))?;
+    if out.drift_blocked {
+        let session = slot.as_mut().expect("session exists");
+        session.screen = Screen::Untrusted;
+        return Err(finish_session(session, Status::UntrustedOrigin, acted));
+    }
+    scripts::parse_observation(&out.value).ok_or_else(|| {
+        let session = slot.as_mut().expect("session exists");
+        finish_session(session, Status::Failed, acted)
+    })
+}
+
+fn classify_portal_for_resume<D>(
+    session: &mut Session<D>,
+    c: Counts,
+    searched_this_call: &mut bool,
+) -> ResumeStep {
+    if c.vc > 1 || c.vcr > 1 || c.ano > 1 {
+        session.screen = Screen::Choices;
+        session.authenticated_seen = true;
+        return ResumeStep::Stop(Status::AmbiguousControl);
+    }
+    if c.vc == 1 && c.vcr == 1 && c.ano == 1 {
+        session.screen = Screen::Choices;
+        session.authenticated_seen = true;
+        return ResumeStep::Stop(Status::ChoiceRequired);
+    }
+    if c.vc == 1 || c.vcr == 1 || c.ano == 1 {
+        session.screen = Screen::Unknown;
+        return ResumeStep::Stop(Status::UnrecognizedScreen);
+    }
+    if c.baixar > 1 {
+        session.screen = Screen::Cnis;
+        session.authenticated_seen = true;
+        return ResumeStep::Stop(Status::AmbiguousControl);
+    }
+    if c.baixar == 1 {
+        session.screen = Screen::Cnis;
+        session.authenticated_seen = true;
+        return ResumeStep::Run(Script::Click(Target::Baixar));
+    }
+    if c.shortcut > 1 {
+        session.screen = Screen::Home;
+        session.authenticated_seen = true;
+        return ResumeStep::Stop(Status::AmbiguousControl);
+    }
+    if c.shortcut == 1 {
+        session.screen = Screen::Home;
+        session.authenticated_seen = true;
+        return ResumeStep::Run(Script::Click(Target::Shortcut));
+    }
+    if c.search > 1 {
+        session.screen = Screen::Home;
+        session.authenticated_seen = true;
+        return ResumeStep::Stop(Status::AmbiguousControl);
+    }
+    if c.search == 1 && !*searched_this_call {
+        session.screen = Screen::Home;
+        session.authenticated_seen = true;
+        *searched_this_call = true;
+        return ResumeStep::Run(Script::SearchCnis);
+    }
+    if c.entrar >= 1 {
+        session.screen = Screen::PortalSignIn;
+        let status = if session.authenticated_seen {
+            Status::SessionExpired
+        } else {
+            Status::SignInRequired
+        };
+        return ResumeStep::Stop(status);
+    }
+    session.screen = Screen::Unknown;
+    ResumeStep::Stop(Status::UnrecognizedScreen)
+}
+
+fn classify_download_observation<D>(
+    session: &mut Session<D>,
+    obs: Observation,
+) -> Option<AutomationResult> {
+    if let Some(res) = map_non_portal(session, obs.origin, false) {
+        return Some(res);
+    }
+    let mut searched = false;
+    match classify_portal_for_resume(session, obs.counts, &mut searched) {
+        ResumeStep::Stop(Status::ChoiceRequired) => None,
+        ResumeStep::Stop(status) => Some(finish_session(session, status, false)),
+        ResumeStep::Run(_) => Some(finish_session(session, Status::ChoiceNotReady, false)),
+    }
+}
+
+fn map_non_portal<D>(
+    session: &mut Session<D>,
+    origin: Origin,
+    acted: bool,
+) -> Option<AutomationResult> {
+    match origin {
+        Origin::Other => {
+            session.screen = Screen::Untrusted;
+            Some(finish_session(session, Status::UntrustedOrigin, acted))
+        }
+        Origin::Blank => {
+            session.screen = Screen::Blank;
+            Some(finish_session(session, Status::UntrustedOrigin, acted))
+        }
+        Origin::SignIn => Some(map_sign_in(session, Screen::SignIn, acted)),
+        Origin::Portal => None,
+    }
+}
+
+fn map_sign_in<D>(session: &mut Session<D>, screen: Screen, acted: bool) -> AutomationResult {
+    session.screen = screen;
+    let status = if session.authenticated_seen {
+        Status::SessionExpired
+    } else {
+        Status::SignInRequired
+    };
+    finish_session(session, status, acted)
+}
+
+fn handle_driver_error<D>(
+    slot: &mut Option<Session<D>>,
+    err: DriveError,
+    acted: bool,
+) -> AutomationResult {
+    match err {
+        DriveError::TabLost => {
+            let (screen, download) = match slot.take() {
+                Some(s) => (s.screen, s.download),
+                None => (Screen::None, DownloadState::None),
+            };
+            result(Status::TabLost, screen, download, acted)
+        }
+        DriveError::Timeout => {
+            let session = slot.as_mut().expect("session exists on timeout");
+            finish_session(session, Status::TimedOut, acted)
+        }
+        DriveError::Unavailable | DriveError::Protocol => {
+            let session = slot.as_mut().expect("session exists on driver error");
+            finish_session(session, Status::Failed, acted)
+        }
+    }
+}
+
+fn finish_session<D>(session: &mut Session<D>, status: Status, acted: bool) -> AutomationResult {
+    session.last_status = status;
+    result(status, session.screen, session.download, acted)
+}
+
+fn result(
+    status: Status,
+    screen: Screen,
+    download: DownloadState,
+    acted: bool,
+) -> AutomationResult {
+    AutomationResult {
+        status,
+        screen,
+        download,
+        acted,
+        message: message(status),
+    }
+}
+
+/// Motor do `cnis_automation`. Clonável: os clones compartilham a mesma sessão.
+#[derive(Clone)]
+pub struct Automation {
+    engine: Engine<BrowseDriver>,
+}
+
+impl Automation {
+    /// Cria o motor sem abrir nenhum navegador.
+    pub fn new() -> Self {
+        let tab_id = format!("govbr-mcp-cnis-{}", std::process::id());
+        let launch: Launch<BrowseDriver> = Arc::new(move || {
+            let tab_id = tab_id.clone();
+            Box::pin(async move { BrowseDriver::launch(tab_id).await })
+        });
+        Self {
+            engine: Engine::new(launch, scripts::destinations()),
+        }
+    }
+
+    /// Trata uma chamada do `cnis_automation`.
+    pub async fn handle(&self, p: AutomationParams) -> AutomationResult {
+        self.engine.handle(p).await
+    }
+
+    /// Fecha a aba e descarta o driver, com prazo de até 3 s.
+    pub async fn shutdown(&self) {
+        self.engine.shutdown().await;
+    }
+}
+
+impl Default for Automation {
+    fn default() -> Self {
+        Self::new()
+    }
+}
