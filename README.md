@@ -6,51 +6,103 @@ Servidor MCP local e não oficial para encontrar serviços do gov.br. O catálog
 
 > **Aviso.** Este projeto é não oficial e não tem vínculo com gov.br, INSS ou Governo Federal. Esta é a candidata **1.0.0-rc.3**: local e ainda não publicada. Ela está licenciada sob a [licença MIT](LICENSE).
 
+## Início rápido
+
+Este caminho é para colaboradores privados. Na **1.0.0-rc.3**, o mantenedor entrega três arquivos na mesma pasta: o `.tar.gz`, o `.sha256` e o `install.sh`. Pacotes futuros gerados a partir deste ramo também trazem `scripts/install.sh` dentro do `.tar.gz`, com permissão 0644, executado com `bash scripts/install.sh`.
+
+Na pasta desses arquivos, rode:
+
+```sh
+bash install.sh install govbr-mcp-1.0.0-rc.3-x86_64-unknown-linux-gnu.tar.gz
+```
+
+Por padrão, o comando procura o checksum em `<arquivo.tar.gz>.sha256` na mesma pasta. Use `--sha256 <arquivo.sha256>` para indicar outro arquivo e `--replace` para substituir uma versão já instalada com binário diferente. O instalador confere o checksum, testa o binário via `initialize` e instala em `~/.local/opt/govbr-mcp`, sem Rust e sem sudo. Ele nunca edita a configuração de um cliente. É preciso Linux x86-64 com glibc 2.39 ou mais recente.
+
+A configuração do cliente é um passo separado, opt-in:
+
+```sh
+bash install.sh client claude    # Claude Code
+bash install.sh client codex     # Codex
+bash install.sh client print     # outro cliente stdio: imprime o JSON e não grava nada
+```
+
+As opções do comando `client` são:
+
+- `--browse`: ativa a abertura de fichas no [Browse](#browse-da-anomaly-opcional).
+- `--pick-cnis`: ativa o [seletor local de PDF](#conferência-local-do-pdf).
+- `--automate-cnis`: reservado para a automação planejada; o instalador recusa essa opção na RC3 sem gravar nada.
+- `--name <nome>`: define o nome da entrada no cliente. O padrão é `govbr`.
+- `--replace`: substitui uma entrada já existente com esse nome.
+- `--dry-run`: imprime os comandos sem executá-los.
+
+Depois, rode `bash install.sh doctor`. Ele confere arquitetura, glibc, binário e dependências opcionais sem alterar nada. Reinicie o cliente e confirme que aparecem `search_services`, `open_service` e `guide_cnis`.
+
+### O que esta versão faz hoje
+
+A RC3 é uma base guiada. O agente encontra o serviço, dá o link oficial e conduz as etapas do CNIS uma a uma. Você faz login, responde ao segundo fator e ao consentimento e clica na sua própria aba do navegador. Nada é automatizado no portal autenticado. Com `--browse`, o servidor só abre a página pública do serviço.
+
+Planejado, mas fora da RC3: `--automate-cnis`, opcional, em que o agente dirige o navegador pelo Browse da Anomaly. Essa automação está em desenvolvimento no V1-07, e a documentação dela deve ficar em `docs/automation.md`. O instalador recusa `--automate-cnis` quando o binário instalado não suporta a opção, então a RC3 nunca recebe uma configuração inválida.
+
+### Exemplo: vínculos sem salários
+
+```text
+Você: Preciso comprovar meus vínculos de emprego, mas sem mostrar salários.
+Agente: [search_services] Encontrei o CNIS.
+Agente: [guide_cnis login] Abra https://meu.inss.gov.br/#/login numa aba sua e entre você mesmo. Não me envie senha, código nem CPF.
+Você: Entrei.
+Agente: [guide_cnis search] Abra Extrato de Contribuições (CNIS) e clique em Baixar Documento. Me avise quando estiver na lista.
+Você: Estou na lista.
+Agente: [guide_cnis select] Recomendo Vínculos e contribuições. A opção Vínculos, contribuições e remunerações inclui salários. Qual você escolhe?
+Você: Vínculos e contribuições.
+Agente: Ao escolher, o download começa. Confira nos downloads do navegador e me diga "salvei" quando o PDF estiver salvo.
+Você: Salvei.
+Agente: [guide_cnis done] Conclusão confirmada por você. Quer conferir o PDF no seletor local?
+Você: Sim.
+Agente: [cnis_summary] {"status":"recognized","pages":3,"distinct_month_tokens":42}
+```
+
+O resultado traz só o status, as páginas e a contagem de referências MM/AAAA. Não traz datas, valores nem texto.
+
+### Browse da Anomaly (opcional)
+
+O Browse é instalado separadamente, pelo repositório [anomalyco/browse](https://github.com/anomalyco/browse). O comando `browse` precisa estar no PATH do cliente MCP. Você confere a conexão rodando `browse status`. O instalador só verifica a presença do comando (`command -v browse`); nunca executa o Browse nem o ativa sozinho. A abertura de fichas é opt-in: `bash install.sh client claude --browse` (ou `codex`).
+
 ## Instalar o binário (Linux x86-64)
 
-Requisitos:
+Este é o caminho manual, alternativa ao instalador. Requisitos:
 
 - Linux x86-64 com glibc 2.39 ou mais recente. Para ver a versão do seu glibc, rode `ldd --version`; a primeira linha mostra a versão.
 - Ubuntu 24.04, Debian 13 e Fedora 40 atendem. Debian 12 (glibc 2.36) e Ubuntu 22.04 (glibc 2.35) não atendem.
 - Nenhum Rust ou Cargo é necessário para executar o binário.
 - Um cliente MCP que execute servidores por stdio.
 
-O canal planejado é a página de releases do repositório `p4cs-974/govbr-mcp`, com a tag `v1.0.0-rc.3` marcada como pré-lançamento. Os links abaixo seguem esse plano:
+### Instalação manual
+
+Os links abaixo apontam para a página de releases do repositório `p4cs-974/govbr-mcp`, com a tag `v1.0.0-rc.3` marcada como pré-lançamento. Essa release ainda não foi publicada, então os links devolvem erro 404. Por enquanto, o mantenedor entrega os dois arquivos diretamente. Baixe-os para a mesma pasta:
 
 ```sh
 curl -fLO https://github.com/p4cs-974/govbr-mcp/releases/download/v1.0.0-rc.3/govbr-mcp-1.0.0-rc.3-x86_64-unknown-linux-gnu.tar.gz
 curl -fLO https://github.com/p4cs-974/govbr-mcp/releases/download/v1.0.0-rc.3/govbr-mcp-1.0.0-rc.3-x86_64-unknown-linux-gnu.tar.gz.sha256
-```
-
-Até o mantenedor publicar essa release, os links não existem e devolvem erro 404. Nesse caso, o mantenedor entrega os dois arquivos. Baixe-os para a mesma pasta. Se eles vierem dentro de um `.zip` (por exemplo, um artefato do CI), extraia o `.zip` antes:
-
-- `govbr-mcp-1.0.0-rc.3-x86_64-unknown-linux-gnu.tar.gz`
-- `govbr-mcp-1.0.0-rc.3-x86_64-unknown-linux-gnu.tar.gz.sha256`
-
-Confira a integridade antes de usar. Na pasta em que estão os dois arquivos:
-
-```sh
 sha256sum -c govbr-mcp-1.0.0-rc.3-x86_64-unknown-linux-gnu.tar.gz.sha256
 ```
 
 A saída deve terminar com `OK`. Se aparecer `FAILED` ou qualquer outra coisa, não instale.
 
-Extraia o pacote e copie o binário para `~/.local/opt/govbr-mcp/1.0.0-rc.3/`:
+Extraia o pacote, instale o binário na pasta da versão e aponte `current` para ela:
 
 ```sh
 tar -xzf govbr-mcp-1.0.0-rc.3-x86_64-unknown-linux-gnu.tar.gz
 install -Dm755 govbr-mcp-1.0.0-rc.3-x86_64-unknown-linux-gnu/govbr-mcp ~/.local/opt/govbr-mcp/1.0.0-rc.3/govbr-mcp
+ln -sfn 1.0.0-rc.3 ~/.local/opt/govbr-mcp/current
 ```
 
-O pacote traz o binário `govbr-mcp`, `README.md`, `CHANGELOG.md`, `SECURITY.md`, `LICENSE` e `assets/icon.svg`, o ícone que aparece no topo deste README.
-
-No cliente MCP, use o caminho absoluto do binário. `~` não é expandido em arquivos JSON de configuração, então escreva o caminho completo. Com o usuário `voce`, o exemplo fica assim:
+No cliente MCP, use o caminho absoluto `~/.local/opt/govbr-mcp/current/govbr-mcp`. `~` não é expandido em arquivos JSON de configuração, então escreva o caminho completo. Como o caminho passa por `current`, uma atualização troca só o link. Com o usuário `voce`, o exemplo fica assim:
 
 ```json
 {
   "mcpServers": {
     "govbr": {
-      "command": "/home/voce/.local/opt/govbr-mcp/1.0.0-rc.3/govbr-mcp",
+      "command": "/home/voce/.local/opt/govbr-mcp/current/govbr-mcp",
       "args": []
     }
   }
@@ -66,18 +118,22 @@ No OpenCode, o servidor fica em `mcp.servers` e `command` é uma lista:
     "servers": {
       "govbr": {
         "type": "local",
-        "command": ["/home/voce/.local/opt/govbr-mcp/1.0.0-rc.3/govbr-mcp"]
+        "command": ["/home/voce/.local/opt/govbr-mcp/current/govbr-mcp"]
       }
     }
   }
 }
 ```
 
-Com `--pick-cnis`, o OpenCode também precisa de um tempo limite maior. Veja [Tempo, privacidade e limites](#tempo-privacidade-e-limites).
+Com `--pick-cnis`, o cliente também precisa de um tempo limite maior. Veja [Tempo, privacidade e limites](#tempo-privacidade-e-limites).
 
 Em outros clientes, o formato da configuração muda. O que não muda é o caminho absoluto no campo do comando.
 
 Reinicie o cliente MCP. Depois confirme que aparecem `search_services`, `open_service` e `guide_cnis`. Com `--pick-cnis` ou `--cnis-pdf`, aparece também `cnis_summary`.
+
+### Instalação pelo GitHub (futura)
+
+**Ainda não funciona.** Nenhuma release foi publicada no GitHub. Quando houver uma release privada, rode `gh auth login` e depois `bash install.sh github v<versão> [--repo <dono/repo>] [--replace]`. O repositório padrão é `p4cs-974/govbr-mcp`, `--replace` substitui uma versão já instalada com outro binário e o script não guarda tokens.
 
 ## Dependências opcionais
 
@@ -127,15 +183,9 @@ Ao receber `initialize`, o servidor responde com `serverInfo.name` igual a `govb
 
 ## Remover
 
-1. Apague a entrada do servidor na configuração do cliente. No exemplo geral, ela fica em `mcpServers`. No exemplo do OpenCode, fica em `mcp.servers`. A chave pode ter outro nome se você escolheu outro.
-2. Reinicie o cliente MCP.
-3. Apague a pasta da versão instalada:
+`bash install.sh uninstall` remove a versão atual e aponta `current` de volta para `previous`, se existir. `bash install.sh uninstall <versão>` remove uma versão específica. `bash install.sh uninstall --all` apaga a pasta inteira, somente se ela tiver apenas o layout do instalador. Nenhum desses comandos altera a configuração do cliente; ao remover a instalação atual ou total, o script imprime os comandos `claude mcp remove` e `codex mcp remove` para você rodar se quiser apagar a entrada.
 
-   ```sh
-   rm -r ~/.local/opt/govbr-mcp/1.0.0-rc.3
-   ```
-
-   Se essa era a última versão instalada, a pasta `~/.local/opt/govbr-mcp/` fica vazia. Ela pode ser apagada com `rmdir ~/.local/opt/govbr-mcp`, que só funciona com a pasta vazia.
+Manualmente, apague a entrada do servidor na configuração do cliente, reinicie o cliente e rode `rm ~/.local/opt/govbr-mcp/current` e `rm -r ~/.local/opt/govbr-mcp/1.0.0-rc.3`.
 
 O servidor não cria, não guarda e não lê arquivos próprios. Não há banco de dados nem histórico. Os resultados existem só enquanto o processo roda. Esses passos não removem o Browse, o `zenity` nem o `pdftotext`.
 
@@ -143,16 +193,11 @@ Os passos acima também não apagam o registro de arquivos recentes do GTK. Veja
 
 ## Voltar à versão anterior
 
-A versão anterior empacotada é a 1.0.0-rc.2, também candidata local e não publicada. Use-a só se você tiver o `.tar.gz` e o `.sha256` dela guardados. Quem rodou uma versão compilada do código pode apontar `command` de volta para o caminho absoluto desse binário.
+A versão anterior empacotada é a 1.0.0-rc.2, também candidata local e não publicada. Antes de trocar de versão, guarde o `.tar.gz` e o `.sha256` de cada versão instalada, não só a pasta. Não apague a versão anterior até a nova funcionar.
 
-Antes de trocar de versão, guarde o pacote `.tar.gz` e o `.sha256` de cada versão instalada, não só a pasta. Não apague a versão anterior até a nova funcionar.
+Com o instalador, `bash install.sh rollback` troca `current` com `previous` e testa a versão restaurada. Se `previous` não existir, reinstale a versão anterior a partir do pacote guardado: `bash install.sh install govbr-mcp-1.0.0-rc.2-x86_64-unknown-linux-gnu.tar.gz`.
 
-1. Se a pasta da versão anterior ainda existe (`~/.local/opt/govbr-mcp/<versão anterior>/`), vá para o passo 3.
-2. Se a pasta foi removida, reinstale a versão anterior a partir do pacote guardado:
-   - Na pasta em que estão o `.tar.gz` e o `.sha256`, rode `sha256sum -c <arquivo>.sha256`. Só continue se aparecer `OK`.
-   - Extraia o pacote e instale o binário em `~/.local/opt/govbr-mcp/<versão anterior>/`, como na seção de instalação.
-3. No cliente MCP, aponte `command` (ou `command[0]` no OpenCode) para o caminho absoluto dessa pasta, por exemplo `/home/voce/.local/opt/govbr-mcp/<versão anterior>/govbr-mcp`. Não use `~`.
-4. Reinicie o cliente MCP e confira as ferramentas, como na instalação. Se o cliente mostrar a versão do servidor, confirme que é `<versão anterior>`.
+Manualmente, confira o `.sha256` guardado, instale o binário em `~/.local/opt/govbr-mcp/<versão anterior>/` e rode `ln -sfn <versão anterior> ~/.local/opt/govbr-mcp/current`. A configuração do cliente não muda.
 
 ## Encontrar um serviço
 
@@ -254,13 +299,15 @@ Cada chamada é uma nova escolha. O servidor não guarda resultado entre chamada
       "servers": {
         "govbr": {
           "type": "local",
-          "command": ["/home/voce/.local/opt/govbr-mcp/1.0.0-rc.3/govbr-mcp", "--pick-cnis"],
+          "command": ["/home/voce/.local/opt/govbr-mcp/current/govbr-mcp", "--pick-cnis"],
           "timeout": { "execution": 150000 }
         }
       }
     }
   }
   ```
+- Na **Codex CLI**, adicione `tool_timeout_sec = 150` na seção `[mcp_servers.govbr]` de `~/.codex/config.toml`, ou no `config.toml` dentro de `$CODEX_HOME`. Se escolheu outro nome com `--name`, troque `govbr` pelo nome configurado. Essa chave foi verificada com a Codex CLI em um `HOME` isolado, onde `codex mcp get govbr` exibe `tool_timeout_sec: 150`.
+- No **Claude Code**, defina `MCP_TOOL_TIMEOUT=150000` no ambiente antes de iniciar o cliente. A variável aparece no binário do Claude Code, mas ainda não foi verificada de ponta a ponta em execução real.
 - Em uma área de trabalho real, o GTK pode registrar o arquivo escolhido na lista de arquivos recentes (`recently-used.xbel`). O servidor não controla esse registro.
 - Aceita só arquivo regular de até 20 MiB. O texto extraído tem limite de 8 MiB.
 - O reconhecimento por palavras não comprova origem, titularidade, autenticidade, tempo de contribuição nem direito a benefício. Uma referência MM/AAAA pode aparecer por vários motivos. PDFs digitalizados sem texto podem não ser reconhecidos.
