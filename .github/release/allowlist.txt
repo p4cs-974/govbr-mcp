@@ -8,3 +8,4 @@ CHANGELOG.md
 SECURITY.md
 LICENSE
 assets/icon.svg
+scripts/install.sh
