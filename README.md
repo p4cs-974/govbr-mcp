@@ -4,14 +4,84 @@
 
 Servidor MCP local e não oficial para encontrar serviços do gov.br. O catálogo inclui CPF, certidão de regularidade fiscal, CNIS, Carteira de Trabalho Digital e Meu Imposto de Renda.
 
-## Executar
+> **Aviso.** Este projeto é não oficial e não tem vínculo com gov.br, INSS ou Governo Federal. Esta é a candidata **1.0.0-rc.1**: local e ainda não publicada. O mantenedor ainda não definiu a licença, e por enquanto nenhuma licença de uso é concedida.
 
-Use Rust estável com Cargo. O arquivo `.tool-versions` seleciona o Rust estável para quem usa mise.
+## Instalar o binário (Linux x86-64)
+
+Requisitos:
+
+- Linux x86-64 com glibc 2.39 ou mais recente.
+- Nenhum Rust ou Cargo é necessário para executar o binário.
+- Um cliente MCP que execute servidores por stdio.
+
+Baixe os dois arquivos para a mesma pasta. O canal de publicação ainda não foi definido; nesta candidata, o mantenedor entrega os dois arquivos. Se eles vierem dentro de um `.zip` (por exemplo, um artefato do CI), extraia o `.zip` antes:
+
+- `govbr-mcp-1.0.0-rc.1-x86_64-unknown-linux-gnu.tar.gz`
+- `govbr-mcp-1.0.0-rc.1-x86_64-unknown-linux-gnu.tar.gz.sha256`
+
+Confira a integridade antes de usar. Na pasta em que estão os dois arquivos:
 
 ```sh
-cargo build --locked
-./target/debug/govbr-mcp
+sha256sum -c govbr-mcp-1.0.0-rc.1-x86_64-unknown-linux-gnu.tar.gz.sha256
 ```
+
+A saída deve terminar com `OK`. Se aparecer `FAILED` ou qualquer outra coisa, não instale.
+
+Extraia o pacote e copie o binário para `~/.local/opt/govbr-mcp/1.0.0-rc.1/`:
+
+```sh
+tar -xzf govbr-mcp-1.0.0-rc.1-x86_64-unknown-linux-gnu.tar.gz
+install -Dm755 govbr-mcp-1.0.0-rc.1-x86_64-unknown-linux-gnu/govbr-mcp ~/.local/opt/govbr-mcp/1.0.0-rc.1/govbr-mcp
+```
+
+No cliente MCP, use o caminho absoluto do binário. `~` não é expandido em arquivos JSON de configuração, então escreva o caminho completo. Com o usuário `voce`, o exemplo fica assim:
+
+```json
+{
+  "mcpServers": {
+    "govbr": {
+      "command": "/home/voce/.local/opt/govbr-mcp/1.0.0-rc.1/govbr-mcp",
+      "args": []
+    }
+  }
+}
+```
+
+No OpenCode, o servidor fica em `mcp.servers` e `command` é uma lista:
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "govbr": {
+        "type": "local",
+        "command": ["/home/voce/.local/opt/govbr-mcp/1.0.0-rc.1/govbr-mcp"]
+      }
+    }
+  }
+}
+```
+
+Com `--pick-cnis`, o OpenCode também precisa de um tempo limite maior. Veja [Tempo, privacidade e limites](#tempo-privacidade-e-limites).
+
+Em outros clientes, o formato da configuração muda. O que não muda é o caminho absoluto no campo do comando.
+
+Reinicie o cliente MCP. Depois confirme que aparecem `search_services`, `open_service` e `guide_cnis`. Com `--pick-cnis` ou `--cnis-pdf`, aparece também `cnis_summary`.
+
+## Dependências opcionais
+
+O servidor funciona sem nenhuma destas dependências. Busca, link e guia do CNIS não usam programas externos.
+
+| Recurso | O que instalar | Sem a dependência |
+|---|---|---|
+| Abrir a ficha no Browse (`--browse`) | `browse` no PATH do cliente | `open_service` devolve `opened: false` e o link oficial. O link também volta se o Browse não responder em 20 s. |
+| Escolher o PDF no seletor (`--pick-cnis`) | `zenity`, `pdftotext` (pacote poppler-utils) e um ambiente gráfico com `DISPLAY`, `WAYLAND_DISPLAY` ou `BROADWAY_DISPLAY` preenchido | Sem ambiente gráfico: `no_desktop`. Sem `zenity`: `picker_missing`. Os dois saem antes de qualquer diálogo. Sem `pdftotext`: o diálogo abre, e só depois da escolha vem `tool_missing`. Instale o poppler-utils antes. |
+| Conferir um PDF indicado ao iniciar (`--cnis-pdf`) | `pdftotext` (pacote poppler-utils) | `tool_missing`. O servidor inicia mesmo assim. |
+
+O Browse é o [Browse da Anomaly](https://github.com/anomalyco/browse). Veja a instalação dele no repositório.
+
+## Opções e configuração do cliente
 
 O processo aguarda mensagens MCP por stdio. No cliente MCP, substitua o caminho pelo caminho absoluto do binário.
 
@@ -19,7 +89,7 @@ O processo aguarda mensagens MCP por stdio. No cliente MCP, substitua o caminho 
 govbr-mcp [--browse] [--cnis-pdf CAMINHO | --pick-cnis]
 ```
 
-- `--browse`: abre fichas públicas no Browse. Veja abaixo.
+- `--browse`: abre fichas públicas no Browse. Com essa opção, `open_service` abre a aba sem nova confirmação do servidor. A aba abre quando o agente chama a ferramenta. Veja abaixo.
 - `--cnis-pdf CAMINHO`: confere o PDF do CNIS que você indicou ao iniciar o servidor.
 - `--pick-cnis`: abre um seletor de arquivos local quando o agente pede a conferência.
 
@@ -31,7 +101,7 @@ No cliente MCP, use um destes `args`:
 {
   "mcpServers": {
     "govbr": {
-      "command": "/caminho/govbr-mcp/target/debug/govbr-mcp",
+      "command": "/caminho/absoluto/govbr-mcp",
       "args": []
     }
   }
@@ -43,9 +113,34 @@ No cliente MCP, use um destes `args`:
 - Com arquivo fixo: `"args": ["--cnis-pdf", "/home/voce/cnis.pdf"]`.
 - Com Browse e seletor: `"args": ["--browse", "--pick-cnis"]`.
 
-Ao receber `initialize`, o servidor responde com `serverInfo.name` igual a `govbr-mcp` e a versão do pacote (hoje `0.1.0`).
+Ao receber `initialize`, o servidor responde com `serverInfo.name` igual a `govbr-mcp` e a versão do pacote (nesta release, `1.0.0-rc.1`).
 
-Para abrir fichas públicas, instale e conecte o [Browse da Anomaly](https://github.com/anomalyco/browse). Deixe `browse` no PATH do cliente e use `"args": ["--browse"]`. Essa opção permite abrir abas sem nova confirmação do servidor.
+## Remover
+
+1. Apague a entrada do servidor na configuração do cliente. No exemplo geral, ela fica em `mcpServers`. No exemplo do OpenCode, fica em `mcp.servers`. A chave pode ter outro nome se você escolheu outro.
+2. Reinicie o cliente MCP.
+3. Apague a pasta da versão instalada:
+
+   ```sh
+   rm -r ~/.local/opt/govbr-mcp/1.0.0-rc.1
+   ```
+
+O servidor não cria, não guarda e não lê arquivos próprios. Não há banco de dados nem histórico. Os resultados existem só enquanto o processo roda. Esses passos não removem o Browse, o `zenity` nem o `pdftotext`.
+
+Os passos acima também não apagam o registro de arquivos recentes do GTK. Veja [Tempo, privacidade e limites](#tempo-privacidade-e-limites).
+
+## Voltar à versão anterior
+
+A 1.0.0-rc.1 é a primeira versão empacotada, por isso não há pacote anterior guardado. Quem rodou uma versão compilada do código pode apontar `command` de volta para o caminho absoluto desse binário.
+
+Antes de trocar de versão, guarde o pacote `.tar.gz` e o `.sha256` de cada versão instalada, não só a pasta. Não apague a versão anterior até a nova funcionar.
+
+1. Se a pasta da versão anterior ainda existe (`~/.local/opt/govbr-mcp/<versão anterior>/`), vá para o passo 3.
+2. Se a pasta foi removida, reinstale a versão anterior a partir do pacote guardado:
+   - Na pasta em que estão o `.tar.gz` e o `.sha256`, rode `sha256sum -c <arquivo>.sha256`. Só continue se aparecer `OK`.
+   - Extraia o pacote e instale o binário em `~/.local/opt/govbr-mcp/<versão anterior>/`, como na seção de instalação.
+3. No cliente MCP, aponte `command` (ou `command[0]` no OpenCode) para o caminho absoluto dessa pasta, por exemplo `/home/voce/.local/opt/govbr-mcp/<versão anterior>/govbr-mcp`. Não use `~`.
+4. Reinicie o cliente MCP e confira as ferramentas, como na instalação. Se o cliente mostrar a versão do servidor, confirme que é `<versão anterior>`.
 
 ## Encontrar um serviço
 
@@ -111,7 +206,7 @@ Nada é lido ao iniciar o servidor. Cada chamada de `cnis_summary` abre um diál
 
 > Escolha o PDF do CNIS. O agente recebe só o reconhecimento, as páginas e a quantidade de referências MM/AAAA. Nenhum texto, valor, data ou caminho é compartilhado.
 
-O modo precisa de `zenity`, de `pdftotext` (poppler-utils) e de uma variável `DISPLAY`, `WAYLAND_DISPLAY` ou `BROADWAY_DISPLAY` com valor. Sem isso, o status é `no_desktop` e nenhum diálogo abre.
+O modo precisa de `zenity`, de `pdftotext` (poppler-utils) e de uma variável `DISPLAY`, `WAYLAND_DISPLAY` ou `BROADWAY_DISPLAY` com valor. Sem área gráfica, o status é `no_desktop` e nenhum diálogo abre. Sem `zenity`, o status é `picker_missing`, também sem diálogo. Sem `pdftotext`, o diálogo abre normalmente, e só depois da escolha o status vira `tool_missing`. Por isso, instale o poppler-utils antes de usar `--pick-cnis`.
 
 A resposta tem os mesmos campos do modo pré-carregado, mais `message`, em português. Os status `recognized`, `unrecognized`, `tool_missing` e `failed` têm o mesmo sentido. Estes são extras:
 
@@ -132,23 +227,48 @@ Cada chamada é uma nova escolha. O servidor não guarda resultado entre chamada
 
 ## Tempo, privacidade e limites
 
-- O diálogo fica aberto até 120 s. Depois da escolha, a leitura e o `pdftotext` têm 20 s no total. Configure o tempo limite de ferramentas do cliente para pelo menos 150 s. No OpenCode 2.5.1, esse limite é `timeout.execution` (em milissegundos) na entrada do servidor. Sem ele, chamadas de até 100 s concluíram no teste com diálogo falso. Com `150000`, o limite cobre 120 s + 20 s. Ao expirar, o OpenCode cancela a chamada e o servidor fecha o diálogo:
+- O diálogo fica aberto até 120 s. Depois da escolha, a leitura e o `pdftotext` têm 20 s no total. Configure o tempo limite de ferramentas do cliente para pelo menos 150 s.
+- No OpenCode 2.5.1, verificado com um diálogo falso:
+  - O servidor é lido em `mcp.servers.<nome>`. O formato plano `mcp.<nome>` também carrega. Uma entrada plana com `timeout` em forma de objeto é ignorada, e o log do OpenCode registra um aviso. Um `timeout` numérico na forma plana funciona, mas não está no esquema. Use a forma aninhada.
+  - `timeout.execution` está em milissegundos e vale para cada servidor.
+  - `~` não é expandido. Use o caminho absoluto.
+  - Na primeira vez, `opencode mcp list` pode mostrar "No MCP servers configured". Rode de novo: o servidor aparece como conectado.
+  - Com `timeout.execution` de `150000`, um diálogo falso de 10 s concluiu normalmente. Um diálogo real de até 120 s, mais 20 s de leitura, não foi medido aqui. Ao expirar o tempo, o OpenCode cancela a chamada, e o diálogo é fechado.
 
   ```json
   {
     "$schema": "https://opencode.ai/config.json",
-    "mcp": { "servers": { "govbr": {
-      "type": "local",
-      "command": ["/caminho/govbr-mcp/target/debug/govbr-mcp", "--pick-cnis"],
-      "timeout": { "execution": 150000 }
-    } } }
+    "mcp": {
+      "servers": {
+        "govbr": {
+          "type": "local",
+          "command": ["/home/voce/.local/opt/govbr-mcp/1.0.0-rc.1/govbr-mcp", "--pick-cnis"],
+          "timeout": { "execution": 150000 }
+        }
+      }
+    }
   }
   ```
 - Em uma área de trabalho real, o GTK pode registrar o arquivo escolhido na lista de arquivos recentes (`recently-used.xbel`). O servidor não controla esse registro.
 - Aceita só arquivo regular de até 20 MiB. O texto extraído tem limite de 8 MiB.
 - O reconhecimento por palavras não comprova origem, titularidade, autenticidade, tempo de contribuição nem direito a benefício. Uma referência MM/AAAA pode aparecer por vários motivos. PDFs digitalizados sem texto podem não ser reconhecidos.
 
+## Compilar a partir do código
+
+Use Rust estável com Cargo. O arquivo `.tool-versions` seleciona o Rust estável para quem usa mise.
+
+```sh
+cargo build --locked
+./target/debug/govbr-mcp
+```
+
+O processo aguarda mensagens MCP por stdio. Para uso normal, instale o binário como descrito em [Instalar o binário](#instalar-o-binário-linux-x86-64). Compilar serve para desenvolver.
+
 ## Desenvolver com pouco espaço em disco
+
+O CI (`.github/workflows/ci.yml`) roda formatação, Clippy com `-D warnings`, testes e build de release com `--locked`. Depois empacota o binário com `.github/release/package.sh` e confere o pacote contra `.github/release/allowlist.txt`. O binário de release tem limite de 25 MiB.
+
+O artefato baixado do CI vem num `.zip` que contém o `.tar.gz` e o `.sha256`. Extraia o `.zip` primeiro e só depois rode `sha256sum -c` sobre o `.sha256`. Um empacotamento local recusa árvore com mudanças em relação ao HEAD. `PACKAGE_ALLOW_DIRTY=1` contorna essa checagem só para teste, e o script avisa ao usar.
 
 Use `cargo check --locked` para verificar uma edição sem gerar o executável. Rode `cargo test --locked` e `cargo fmt --check` para validar o projeto. Os testes que geram PDF sintético ou usam o `pdftotext` real precisam dele no PATH (`sudo apt install poppler-utils` no Debian e no Ubuntu). Sem ele, esses testes falham. A ausência da ferramenta é coberta por `reports_missing_pdftotext` em `tests/stdio.rs` e por `missing_pdftotext_is_tool_missing` em `tests/document.rs`. Os testes de seletor usam um Zenity falso. O teste com Zenity real está marcado com `#[ignore]` e exige área de trabalho.
 
