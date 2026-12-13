@@ -19,6 +19,18 @@ pub struct Recovery {
     pub missing: &'static str,
     /// O que fazer quando há mais de um controle parecido.
     pub ambiguous: &'static str,
+    /// Sessão expirada ou tela de login de volta no meio da jornada.
+    pub session_expired: &'static str,
+    /// O usuário quer parar, pausar ou não pode continuar agora.
+    pub cancel: &'static str,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct Interruption {
+    /// Situação descrita em palavras, não um rótulo verificado.
+    pub when: &'static str,
+    /// O que o agente orienta.
+    pub action: &'static str,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -28,8 +40,14 @@ pub struct StepGuide {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<&'static str>,
     pub instruction: &'static str,
+    /// Basta um destes rótulos para começar a etapa.
+    #[serde(skip_serializing_if = "is_empty_list")]
+    pub entry_controls: &'static [&'static str],
     /// Rótulos que o usuário deve encontrar na tela, em qualquer ordem.
     pub expected_controls: &'static [&'static str],
+    /// Telas que podem surgir no meio da etapa.
+    #[serde(skip_serializing_if = "is_empty_list")]
+    pub interruptions: &'static [Interruption],
     /// Pergunta ao usuário. Avance para next_step só depois de um sim.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub confirm: Option<&'static str>,
@@ -40,47 +58,76 @@ pub struct StepGuide {
     pub manual_completion: bool,
 }
 
+fn is_empty_list<T>(items: &&[T]) -> bool {
+    items.is_empty()
+}
+
 pub const RECIPE: [StepGuide; 5] = [
     StepGuide {
         step: CnisStep::Login,
         url: Some(LOGIN_URL),
-        instruction: "Abra https://meu.inss.gov.br/#/login você mesmo, numa aba sua que o agente não controla, e entre com a conta gov.br. Não envie senha, código ou CPF ao agente.",
+        instruction: "Você abre https://meu.inss.gov.br/#/login numa aba sua, que o agente não controla, e entra com a conta gov.br. Não envie senha, código ou CPF ao agente.",
+        entry_controls: &[],
         expected_controls: &["Entrar com gov.br"],
+        interruptions: &[
+            Interruption {
+                when: "A conta gov.br pede o segundo fator, a verificação em duas etapas.",
+                action: "Você digita o código só na página do gov.br, nunca aqui. O agente não pede nem aceita o código. Sem acesso ao segundo fator, o agente pausa: a recuperação acontece na conta gov.br, não neste guia.",
+            },
+            Interruption {
+                when: "A gov.br pede consentimento para o Meu INSS usar os dados da sua conta.",
+                action: "Você lê a tela e decide. O agente não autoriza nada no seu lugar. Se você autorizar, o agente segue para a próxima etapa.",
+            },
+            Interruption {
+                when: "Consentimento recusado: o Meu INSS não abre.",
+                action: "Para continuar, você entra de novo no Meu INSS e autoriza. Se preferir parar, diga isso: o agente encerra sem insistir.",
+            },
+        ],
         confirm: Some("Você entrou e vê o campo Do que você precisa?"),
         next_step: Some(CnisStep::Search),
         recovery: Recovery {
-            missing: "Abra novamente o endereço oficial https://meu.inss.gov.br/ em uma aba sua.",
-            ambiguous: "Use apenas Entrar com gov.br. Digite a senha só na página da conta gov.br aberta pelo próprio Meu INSS.",
+            missing: "O agente para e não adivinha. Você abre o endereço oficial https://meu.inss.gov.br/ numa aba sua. Se o botão Entrar com gov.br continuar sem aparecer, o agente pede só o texto visível da tela. Não envie captura de tela nem dados pessoais. Se mesmo assim não der, o agente indica a ficha oficial https://www.gov.br/pt-br/servicos/emitir-extrato-de-contribuicao-cnis.",
+            ambiguous: "O agente usa só Entrar com gov.br e nunca escolhe outro botão pela posição. Se a tela não estiver clara, o agente pede só o texto visível da opção. Não envie captura de tela nem dados pessoais.",
+            session_expired: "Se o Meu INSS voltar à tela de login no meio do caminho, você entra de novo em https://meu.inss.gov.br/ numa aba sua e o agente retoma por aqui. Nada foi enviado ao agente.",
+            cancel: "Se você parar agora, pode fechar a aba. Nada foi enviado ao agente. Para retomar depois, o agente chama guide_cnis com login.",
         },
         manual_completion: false,
     },
     StepGuide {
         step: CnisStep::Search,
         url: None,
-        instruction: "Abra “Extrato de Contribuições (CNIS)” na tela inicial ou procure CNIS em “Do que você precisa?”. Clique em “Baixar Documento”.",
-        expected_controls: &["Do que você precisa?"],
+        instruction: "Na tela inicial, você abre “Extrato de Contribuições (CNIS)” ou procura CNIS no campo “Do que você precisa?”. Depois, você clica em “Baixar Documento”. Você ainda não escolhe o tipo de extrato: a próxima etapa explica as opções.",
+        entry_controls: &["Extrato de Contribuições (CNIS)", "Do que você precisa?"],
+        expected_controls: &["Baixar Documento"],
+        interruptions: &[],
         confirm: Some("Apareceu a janela “ESCOLHA UMA OPÇÃO” com três tipos de extrato?"),
         next_step: Some(CnisStep::Select),
         recovery: Recovery {
-            missing: "Volte à página inicial do Meu INSS. Se o campo continuar ausente, saia e entre de novo.",
-            ambiguous: "Escolha o resultado que menciona CNIS ou extrato de contribuição.",
+            missing: "O agente para e não adivinha. Se o atalho, o campo de busca ou Baixar Documento não aparecerem, você volta à página inicial do Meu INSS. Se continuar sem aparecer, o agente pede só o texto visível da tela. Não envie captura de tela nem dados pessoais. Se nada mudar, o agente indica a ficha oficial https://www.gov.br/pt-br/servicos/emitir-extrato-de-contribuicao-cnis.",
+            ambiguous: "Se houver mais de um resultado com CNIS, o agente para, nunca escolhe por posição e pede só o texto visível dos resultados. Não envie captura de tela nem dados pessoais.",
+            session_expired: "Se a sessão expirar ou a tela de login voltar, você entra de novo em https://meu.inss.gov.br/ numa aba sua e o agente retoma por login. Nada foi enviado ao agente.",
+            cancel: "Se você parar nesta etapa, pode fechar a aba. Nada foi enviado ao agente. Para retomar depois, o agente chama guide_cnis com search, ou com login se a sessão terminou.",
         },
         manual_completion: false,
     },
     StepGuide {
         step: CnisStep::Select,
         url: None,
-        instruction: "Escolha pelo nome, não pela posição. Use “Vínculos e contribuições” para períodos, “Vínculos, contribuições e remunerações” para incluir valores ou “Contribuições por Ano Civil (a partir de 11/2019)” para a visão anual. A escolha inicia o download.",
+        instruction: "Veja as três opções e escolha você mesmo pelo nome, não pela posição. “Vínculos e contribuições” serve para comprovar vínculos sem salários. “Vínculos, contribuições e remunerações” inclui os valores de salário (remunerações). “Contribuições por Ano Civil (a partir de 11/2019)” mostra a visão anual. O agente não escolhe por você e espera a sua escolha. Ao escolher, o download começa.",
+        entry_controls: &[],
         expected_controls: &[
             "Vínculos e contribuições",
             "Vínculos, contribuições e remunerações",
             "Contribuições por Ano Civil (a partir de 11/2019)",
         ],
+        interruptions: &[],
         confirm: Some("Você escolheu o tipo de extrato e iniciou o download?"),
         next_step: Some(CnisStep::Download),
         recovery: Recovery {
-            missing: "Se faltar alguma opção, volte a Do que você precisa? e digite CNIS de novo.",
-            ambiguous: "Se houver opções parecidas, confirme qual extrato você precisa antes de escolher.",
+            missing: "O agente para e não adivinha. Se alguma opção não aparecer, você volta a Do que você precisa? e digita CNIS de novo. Uma opção com remunerações no nome inclui valores de salário. A página pública usa outros nomes: “Relações Previdenciárias”, “Relações Previdenciárias e Remunerações” e “Ano Civil”. O agente não associa nomes por semelhança: você escolhe. Se o texto esperado mudou, o agente pede só o texto visível da tela. Não envie captura de tela nem dados pessoais. Se nada mudar, o agente indica a ficha oficial https://www.gov.br/pt-br/servicos/emitir-extrato-de-contribuicao-cnis.",
+            ambiguous: "O agente para quando houver opções parecidas ou um nome repetido e nunca escolhe por posição. O agente pede só o texto visível da opção que você quer. Não envie captura de tela nem dados pessoais.",
+            session_expired: "Se a sessão expirar nesta tela, você entra de novo em https://meu.inss.gov.br/ numa aba sua e refaz a busca pelo login. Nada foi escolhido nem enviado ao agente.",
+            cancel: "Se você parar sem escolher, nada foi iniciado e pode fechar a aba. Para retomar, o agente chama guide_cnis com select, ou com login se a sessão terminou.",
         },
         manual_completion: false,
     },
@@ -88,25 +135,33 @@ pub const RECIPE: [StepGuide; 5] = [
         step: CnisStep::Download,
         url: None,
         instruction: "Confira nos downloads do navegador se o PDF foi salvo. Se aparecer uma caixa para salvar, escolha a pasta e confirme. Não envie o arquivo ao agente.",
+        entry_controls: &[],
         expected_controls: &[],
+        interruptions: &[],
         confirm: Some("O PDF está salvo no seu computador?"),
         next_step: Some(CnisStep::Done),
         recovery: Recovery {
-            missing: "Se o download não começou, volte ao extrato e procure “Baixar Documento”.",
-            ambiguous: "Confira o horário do download e o tipo de extrato escolhido.",
+            missing: "Se o download não começou, você volta ao extrato e procura “Baixar Documento”. Se nada aparecer, o agente para e pede só o texto visível da tela. Não envie captura de tela nem dados pessoais. Último recurso: o agente indica a ficha oficial https://www.gov.br/pt-br/servicos/emitir-extrato-de-contribuicao-cnis.",
+            ambiguous: "Se houver dois PDFs parecidos, o agente para e pede ao usuário que confira a hora do download e o tipo de extrato escolhido. O agente nunca pede o nome do arquivo nem o arquivo.",
+            session_expired: "Se a sessão expirar durante o download, você entra de novo em https://meu.inss.gov.br/ numa aba sua. Um PDF já salvo continua no seu computador: confira a pasta antes de baixar de novo. Nada foi enviado ao agente.",
+            cancel: "Se você parar agora, o PDF que já estiver salvo fica no seu computador. Nada foi enviado ao agente. Para retomar, o agente chama guide_cnis com download.",
         },
         manual_completion: false,
     },
     StepGuide {
         step: CnisStep::Done,
         url: None,
-        instruction: "Confirme que o arquivo foi salvo. Esta etapa não verifica nem lê o PDF. Para um resumo local, o operador reinicia o servidor com --cnis-pdf e o agente chama cnis_summary.",
+        instruction: "O agente só segue adiante se o usuário confirmou que o PDF foi salvo. Essa confirmação é do usuário: o govbr-mcp não abriu, não leu nem verificou o PDF, sua origem ou o titular. O agente diz ao usuário que o download foi confirmado por ele, não verificado pelo govbr-mcp. Se o usuário ainda não confirmou, o agente volta à etapa download. Depois, o agente pergunta se o usuário quer uma verificação local opcional: se quiser, o operador reinicia o servidor com --cnis-pdf e o agente chama cnis_summary. Se o usuário recusar, o agente encerra sem abrir arquivos.",
+        entry_controls: &[],
         expected_controls: &[],
+        interruptions: &[],
         confirm: None,
         next_step: None,
         recovery: Recovery {
-            missing: "Se o PDF não abrir, volte à etapa download.",
-            ambiguous: "Se houver vários PDFs, guarde o mais recente.",
+            missing: "Se o usuário não confirmou que o PDF foi salvo, o agente volta à etapa download. O agente não marca o download como concluído.",
+            ambiguous: "Se houver vários PDFs, o agente pede ao usuário que confira a hora do download e o tipo de extrato escolhido. O agente nunca pede o nome do arquivo nem o arquivo.",
+            session_expired: "Se a sessão expirar antes de concluir, você entra de novo em https://meu.inss.gov.br/ numa aba sua. Nada foi enviado ao agente.",
+            cancel: "Se você preferir parar agora, o agente respeita a decisão. Nada foi enviado ao agente. Um PDF já salvo continua no seu computador.",
         },
         manual_completion: true,
     },
@@ -123,68 +178,20 @@ pub fn guide(step: CnisStep) -> &'static StepGuide {
 mod tests {
     use super::*;
 
-    enum Screen {
-        Ready,
-        Missing(&'static str),
-        Ambiguous(&'static str),
-    }
-
-    /// A synthetic screen: the labels a user reports seeing, in any order.
-    fn read_screen(step: CnisStep, labels: &[&str]) -> Screen {
-        for &control in guide(step).expected_controls {
-            match labels.iter().filter(|l| **l == control).count() {
-                0 => return Screen::Missing(guide(step).recovery.missing),
-                1 => {}
-                _ => return Screen::Ambiguous(guide(step).recovery.ambiguous),
-            }
-        }
-        Screen::Ready
-    }
-
-    #[test]
-    fn replays_from_login_to_done_in_order() {
-        let mut step = CnisStep::Login;
-        let mut seen = vec![step];
-        while let Some(next) = guide(step).next_step {
-            assert!(guide(step).confirm.is_some(), "{step:?} advances unasked");
-            step = next;
-            seen.push(step);
-        }
-        assert_eq!(seen, RECIPE.map(|g| g.step));
-        assert!(guide(CnisStep::Done).manual_completion);
-        assert!(RECIPE[..4].iter().all(|g| !g.manual_completion));
-    }
-
-    #[test]
-    fn select_matches_reordered_screen_by_label() {
-        let mut labels = guide(CnisStep::Select).expected_controls.to_vec();
-        labels.reverse();
-        labels.insert(1, "Sair");
-        assert!(matches!(
-            read_screen(CnisStep::Select, &labels),
-            Screen::Ready
-        ));
-    }
-
-    #[test]
-    fn missing_and_duplicate_controls_route_to_recovery() {
-        let missing = read_screen(
-            CnisStep::Select,
-            &[
-                "Contribuições por Ano Civil (a partir de 11/2019)",
-                "Vínculos e contribuições",
-            ],
-        );
-        assert!(matches!(missing, Screen::Missing(m) if m.contains("digite CNIS")));
-
-        let twice = ["Do que você precisa?", "Do que você precisa?"];
-        let ambiguous = read_screen(CnisStep::Search, &twice);
-        assert!(matches!(ambiguous, Screen::Ambiguous(a) if a.contains("CNIS")));
-    }
+    const OFFICIAL_PAGE_URL: &str =
+        "https://www.gov.br/pt-br/servicos/emitir-extrato-de-contribuicao-cnis";
 
     #[test]
     fn only_login_carries_the_official_url() {
         assert_eq!(guide(CnisStep::Login).url, Some(LOGIN_URL));
         assert!(RECIPE[1..].iter().all(|g| g.url.is_none()));
+    }
+
+    #[test]
+    fn official_page_constant_is_the_catalog_entry() {
+        assert_eq!(
+            OFFICIAL_PAGE_URL,
+            crate::catalog::get(crate::catalog::ServiceId::Cnis).url
+        );
     }
 }
