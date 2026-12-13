@@ -1,31 +1,46 @@
 use std::path::PathBuf;
 
-use govbr_mcp::{cnis_pdf, server::GovBr};
+use govbr_mcp::{
+    cnis_pdf,
+    picker::Picker,
+    server::{CnisPdf, GovBr},
+};
 use rmcp::{ServiceExt, transport::stdio};
 
-const USAGE: &str = "uso: govbr-mcp [--browse] [--cnis-pdf CAMINHO]";
+const USAGE: &str = "uso: govbr-mcp [--browse] [--cnis-pdf CAMINHO | --pick-cnis]";
+
+/// The operator's choice for the CNIS PDF check. The two flags exclude each other.
+enum PdfSource {
+    File(PathBuf),
+    Pick,
+}
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let mut browse = false;
-    let mut pdf: Option<PathBuf> = None;
+    let mut source: Option<PdfSource> = None;
     let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--browse") if !browse => browse = true,
-            Some("--cnis-pdf") if pdf.is_none() => match args.next() {
-                Some(path) => pdf = Some(path.into()),
-                None => usage(),
+            // A value starting with "--" is another flag, not a path; use ./-- to name such a file.
+            Some("--cnis-pdf") if source.is_none() => match args.next() {
+                Some(path) if !path.as_encoded_bytes().starts_with(b"--") => {
+                    source = Some(PdfSource::File(path.into()));
+                }
+                _ => usage(),
             },
+            Some("--pick-cnis") if source.is_none() => source = Some(PdfSource::Pick),
             _ => usage(),
         }
     }
-    // The PDF is read once, before serving; only the summary is kept.
-    let summary = match pdf {
-        Some(path) => Some(cnis_pdf::summarize(&path).await),
-        None => None,
+    // The file is read once, before serving; only the summary is kept. Picker is built once.
+    let cnis_pdf = match source {
+        None => CnisPdf::Off,
+        Some(PdfSource::File(path)) => CnisPdf::Preloaded(cnis_pdf::summarize(&path).await),
+        Some(PdfSource::Pick) => CnisPdf::Picker(Picker::new()),
     };
-    let Ok(service) = GovBr::new(browse, summary).serve(stdio()).await else {
+    let Ok(service) = GovBr::new(browse, cnis_pdf).serve(stdio()).await else {
         std::process::exit(1);
     };
     let _ = service.waiting().await;

@@ -233,6 +233,31 @@ async fn clarification_flow_from_the_v1_example() {
 }
 
 #[tokio::test]
+async fn minimum_wage_question_is_not_a_cnis_request() {
+    let client = connect(&[], None).await;
+    for query in [
+        "INSS salário mínimo",
+        "valor do salário mínimo INSS",
+        "pensão por morte salário mínimo INSS",
+    ] {
+        assert_eq!(
+            services(&client, query).await,
+            Vec::<Value>::new(),
+            "{query}"
+        );
+    }
+    for query in [
+        "meu CNIS mostra salário mínimo",
+        "salário mínimo INSS extrato",
+        "meus vínculos e salário mínimo no INSS",
+    ] {
+        let found = services(&client, query).await;
+        assert_eq!(ids(&found), ["cnis"], "{query}");
+    }
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
 async fn search_never_opens_a_browser() {
     let dir = TempDir::new();
     let marker = dir.0.join("opened");

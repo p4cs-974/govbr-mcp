@@ -174,6 +174,9 @@ const OUT_OF_CATALOG: &[&str] = &[
     "imposto de renda da empresa",
 ];
 
+/// Phrases whose words are not evidence for generic terms: "salário" here is not a salary statement.
+const NOT_GENERIC: &[&str] = &["salário mínimo"];
+
 pub fn get(id: ServiceId) -> &'static Service {
     CATALOG
         .iter()
@@ -197,11 +200,12 @@ pub fn search(query: &str) -> Vec<&'static Service> {
         return Vec::new();
     }
     let words = word_count(&query);
+    let generic_query = without_phrases(&query, NOT_GENERIC);
     let mut strong: Vec<(usize, &'static Service)> = Vec::new();
     let mut weak: Vec<&'static Service> = Vec::new();
     let mut weak_best = 0;
     for service in CATALOG.iter() {
-        let (strong_score, generic) = score(service, &query, words);
+        let (strong_score, generic) = score(service, &query, &generic_query, words);
         if strong_score > 0 {
             strong.push((strong_score, service));
         }
@@ -223,7 +227,7 @@ pub fn search(query: &str) -> Vec<&'static Service> {
     weak
 }
 
-fn score(service: &Service, query: &str, words: usize) -> (usize, usize) {
+fn score(service: &Service, query: &str, generic_query: &str, words: usize) -> (usize, usize) {
     let strong = std::iter::once(service.title)
         .chain(service.aliases.iter().copied())
         .filter_map(|phrase| {
@@ -241,9 +245,21 @@ fn score(service: &Service, query: &str, words: usize) -> (usize, usize) {
     let generic = service
         .generic
         .iter()
-        .filter(|term| contains_phrase(query, &key(term)))
+        .filter(|term| contains_phrase(generic_query, &key(term)))
         .count();
     (strong, generic)
+}
+
+/// The key of `query` with every occurrence of each phrase removed, for counting generic hits only.
+fn without_phrases(query: &str, phrases: &[&str]) -> String {
+    let mut text = format!(" {query} ");
+    for phrase in phrases {
+        let pattern = format!(" {} ", key(phrase));
+        while text.contains(&pattern) {
+            text = text.replacen(&pattern, " ", 1);
+        }
+    }
+    text
 }
 
 /// Lowercase, accent-free words without stopwords, with plurals folded to singular.
@@ -351,6 +367,26 @@ mod tests {
     fn inss_benefit_requests_are_out_of_catalog() {
         assert!(ids("auxílio-doença do INSS").is_empty());
         assert!(ids("quero o benefício do INSS").is_empty());
+    }
+
+    #[test]
+    fn minimum_wage_is_not_a_generic_hit() {
+        assert!(ids("INSS salário mínimo").is_empty());
+        assert!(ids("valor do salário mínimo INSS").is_empty());
+        assert!(ids("pensão por morte salário mínimo INSS").is_empty());
+        assert_eq!(ids("meu CNIS mostra salário mínimo"), [ServiceId::Cnis]);
+        assert_eq!(ids("salário mínimo INSS extrato"), [ServiceId::Cnis]);
+        assert_eq!(
+            ids("meus vínculos e salário mínimo no INSS"),
+            [ServiceId::Cnis]
+        );
+        assert_eq!(
+            ids("contribuição sobre salário mínimo INSS"),
+            [ServiceId::Cnis]
+        );
+        assert_eq!(ids("Quero meu extrato do INSS"), [ServiceId::Cnis]);
+        assert_eq!(ids("meus vínculos sem salários"), [ServiceId::Cnis]);
+        assert_eq!(ids("imposto de renda salário mínimo"), [ServiceId::Ir]);
     }
 
     #[test]

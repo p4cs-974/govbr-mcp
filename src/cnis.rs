@@ -151,7 +151,7 @@ pub const RECIPE: [StepGuide; 5] = [
     StepGuide {
         step: CnisStep::Done,
         url: None,
-        instruction: "O agente só segue adiante se o usuário confirmou que o PDF foi salvo. Essa confirmação é do usuário: o govbr-mcp não abriu, não leu nem verificou o PDF, sua origem ou o titular. O agente diz ao usuário que o download foi confirmado por ele, não verificado pelo govbr-mcp. Se o usuário ainda não confirmou, o agente volta à etapa download. Depois, o agente pergunta se o usuário quer uma verificação local opcional: se quiser, o operador reinicia o servidor com --cnis-pdf e o agente chama cnis_summary. Se o usuário recusar, o agente encerra sem abrir arquivos.",
+        instruction: "O agente só segue adiante se o usuário confirmou que o PDF foi salvo. Essa confirmação é do usuário: o govbr-mcp não abriu, não leu nem verificou o PDF, sua origem ou o titular. O agente diz ao usuário que o download foi confirmado por ele, não verificado pelo govbr-mcp. Se o usuário ainda não confirmou, o agente volta à etapa download. Depois, o agente pergunta se o usuário quer uma verificação local opcional: se quiser e cnis_summary estiver listada, o agente chama cnis_summary (com --pick-cnis, abre um diálogo local em que o usuário escolhe o PDF; com --cnis-pdf, usa o arquivo que o operador indicou ao iniciar). Sem essa ferramenta, o operador pode reiniciar o servidor com --pick-cnis ou --cnis-pdf CAMINHO. Se o usuário recusar, o agente encerra sem abrir arquivos.",
         entry_controls: &[],
         expected_controls: &[],
         interruptions: &[],

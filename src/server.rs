@@ -1,7 +1,8 @@
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{Implementation, ServerCapabilities, ServerConfig};
-use rmcp::{Json, ServerHandler, tool, tool_handler, tool_router};
+use rmcp::service::RequestContext;
+use rmcp::{Json, RoleServer, ServerHandler, tool, tool_handler, tool_router};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -9,6 +10,7 @@ use crate::browse;
 use crate::catalog::{self, Service, ServiceId};
 use crate::cnis::{self, CnisStep, StepGuide};
 use crate::cnis_pdf::Summary;
+use crate::picker::{NOTICE, Pick, Picker};
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -39,6 +41,13 @@ pub struct NoParams {}
 pub struct SummaryResult {
     #[serde(flatten)]
     pub summary: Summary,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct PickResult {
+    #[serde(flatten)]
+    pub pick: Pick,
+    pub message: String,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -74,29 +83,51 @@ impl From<&Service> for ServiceRecord {
     }
 }
 
+/// How the operator enabled the CNIS PDF check. Off lists no cnis_summary tool.
+#[derive(Clone)]
+pub enum CnisPdf {
+    Off,
+    /// --cnis-pdf: the file was read once at startup.
+    Preloaded(Summary),
+    /// --pick-cnis: one local dialog per call, shared busy flag across clones.
+    Picker(Picker),
+}
+
 #[derive(Clone)]
 pub struct GovBr {
     browse: bool,
-    summary: Option<Summary>,
+    cnis_pdf: CnisPdf,
     tool_router: ToolRouter<Self>,
 }
 
 #[tool_router]
 impl GovBr {
-    /// `summary` is the result of the operator's --cnis-pdf; without it cnis_summary is not listed.
-    pub fn new(browse: bool, summary: Option<Summary>) -> Self {
+    /// Picker mode turns cnis_pick into cnis_summary, with the picker description.
+    pub fn new(browse: bool, cnis_pdf: CnisPdf) -> Self {
         let mut tool_router = Self::tool_router();
-        if summary.is_none() {
-            tool_router.remove_route("cnis_summary");
+        match &cnis_pdf {
+            CnisPdf::Off => {
+                tool_router.remove_route("cnis_summary");
+                tool_router.remove_route("cnis_pick");
+            }
+            CnisPdf::Preloaded(_) => tool_router.remove_route("cnis_pick"),
+            CnisPdf::Picker(_) => {
+                tool_router.remove_route("cnis_summary");
+                if let Some(mut route) = tool_router.map.remove("cnis_pick") {
+                    route.attr.name = "cnis_summary".into();
+                    route.attr.description = Some(picker_description().into());
+                    tool_router.add_route(route);
+                }
+            }
         }
         Self {
             browse,
-            summary,
+            cnis_pdf,
             tool_router,
         }
     }
 
-    /// Busca serviços do gov.br por frase em português, sem diferenciar acentos. Retorna os serviços encontrados ou uma lista vazia.
+    /// Busca serviços do gov.br por frase em português, sem diferenciar acentos. Um resultado: é o serviço indicado. Vários: o pedido é ambíguo ou tem mais de um serviço; pergunte ao usuário qual quer e não escolha por ele. Lista vazia: o serviço está fora do catálogo ou o pedido está vago demais; diga que não está coberto ou peça para reformular.
     #[tool]
     async fn search_services(&self, Parameters(p): Parameters<SearchParams>) -> Json<SearchResult> {
         let services = catalog::search(&p.query)
@@ -143,18 +174,57 @@ impl GovBr {
         Parameters(NoParams {}): Parameters<NoParams>,
     ) -> Json<SummaryResult> {
         Json(SummaryResult {
-            summary: self.summary.unwrap_or(Summary::Failed),
+            summary: self.preloaded_summary(),
         })
     }
+
+    // Picker mode only: registered as cnis_summary in new(). Dropping the pick future on
+    // cancellation closes the dialog (kill_on_drop) and frees the busy flag.
+    #[tool]
+    async fn cnis_pick(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(NoParams {}): Parameters<NoParams>,
+    ) -> Json<PickResult> {
+        let pick = match &self.cnis_pdf {
+            CnisPdf::Picker(picker) => tokio::select! {
+                pick = picker.pick() => pick,
+                _ = ctx.ct.cancelled() => Pick::Cancelled,
+            },
+            _ => Pick::Failed,
+        };
+        Json(PickResult {
+            message: pick.message().into(),
+            pick,
+        })
+    }
+
+    /// Unreachable outside Preloaded: new() removes cnis_summary in the other modes.
+    fn preloaded_summary(&self) -> Summary {
+        match &self.cnis_pdf {
+            CnisPdf::Preloaded(summary) => *summary,
+            _ => Summary::Failed,
+        }
+    }
+}
+
+/// Picker-mode description of cnis_summary: the dialog text verbatim, plus when and how to call it.
+fn picker_description() -> String {
+    format!(
+        "Abre um seletor de arquivos local, na área de trabalho do usuário, para a conferência opcional do extrato CNIS. Use somente depois que o usuário pedir essa conferência. Texto do diálogo: {NOTICE} Não aceita caminho nem URL: quem escolhe o arquivo é o usuário. Se ele fechar ou cancelar o diálogo, o status é cancelled e nada é lido. O diálogo pode ficar aberto até 120 s, mais até 20 s de processamento; por isso o tempo limite da chamada no cliente deve ser de pelo menos 150 s. Só um diálogo pode estar aberto por vez; se já houver um, o status é busy. Cada chamada é uma nova escolha: nunca reutilize um resultado anterior. O resultado não comprova origem, titularidade nem autenticidade do PDF."
+    )
 }
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for GovBr {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(Implementation::from_build_env())
+            .with_server_info(Implementation::new(
+                "govbr-mcp",
+                env!("CARGO_PKG_VERSION"),
+            ))
             .with_instructions(
-                "Catálogo fixo de serviços do gov.br. Use search_services para achar o id e open_service para obter o link oficial e as instruções. Para o extrato CNIS, use guide_cnis a partir de login.",
+                "Catálogo fixo de serviços do gov.br. Use search_services para achar o id: com um resultado, use open_service para o link oficial; com vários, pergunte ao usuário qual quer antes de abrir. Para o extrato CNIS, use guide_cnis a partir de login e avance só depois que o usuário confirmar. O agente nunca escolhe o tipo de extrato pelo usuário, nem diz que o download ou a conferência aconteceu, salvo se o usuário ou o resultado da ferramenta disser isso. Use cnis_summary só quando o usuário pedir a conferência opcional e a ferramenta estiver listada.",
             )
     }
 }
