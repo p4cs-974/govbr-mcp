@@ -71,6 +71,9 @@ jobs:
           echo "govbr-mcp is ${size} MiB"
           test "$size" -le 25
 
+      - name: Packaging self-test (offline, synthetic archives)
+        run: .github/release/package_test.sh
+
       - name: Package release archive and check its contents
         run: .github/release/package.sh target/release/govbr-mcp dist
 

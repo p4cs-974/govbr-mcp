@@ -4,35 +4,45 @@
 
 Servidor MCP local e não oficial para encontrar serviços do gov.br. O catálogo inclui CPF, certidão de regularidade fiscal, CNIS, Carteira de Trabalho Digital e Meu Imposto de Renda.
 
-> **Aviso.** Este projeto é não oficial e não tem vínculo com gov.br, INSS ou Governo Federal. Esta é a candidata **1.0.0-rc.1**: local e ainda não publicada. O mantenedor ainda não definiu a licença, e por enquanto nenhuma licença de uso é concedida.
+> **Aviso.** Este projeto é não oficial e não tem vínculo com gov.br, INSS ou Governo Federal. Esta é a candidata **1.0.0-rc.2**: local e ainda não publicada. Ela está licenciada sob a [licença MIT](LICENSE).
 
 ## Instalar o binário (Linux x86-64)
 
 Requisitos:
 
-- Linux x86-64 com glibc 2.39 ou mais recente.
+- Linux x86-64 com glibc 2.39 ou mais recente. Para ver a versão do seu glibc, rode `ldd --version`; a primeira linha mostra a versão.
+- Ubuntu 24.04, Debian 13 e Fedora 40 atendem. Debian 12 (glibc 2.36) e Ubuntu 22.04 (glibc 2.35) não atendem.
 - Nenhum Rust ou Cargo é necessário para executar o binário.
 - Um cliente MCP que execute servidores por stdio.
 
-Baixe os dois arquivos para a mesma pasta. O canal de publicação ainda não foi definido; nesta candidata, o mantenedor entrega os dois arquivos. Se eles vierem dentro de um `.zip` (por exemplo, um artefato do CI), extraia o `.zip` antes:
+O canal planejado é a página de releases do repositório `p4cs-974/govbr-mcp`, com a tag `v1.0.0-rc.2` marcada como pré-lançamento. Os links abaixo seguem esse plano:
 
-- `govbr-mcp-1.0.0-rc.1-x86_64-unknown-linux-gnu.tar.gz`
-- `govbr-mcp-1.0.0-rc.1-x86_64-unknown-linux-gnu.tar.gz.sha256`
+```sh
+curl -fLO https://github.com/p4cs-974/govbr-mcp/releases/download/v1.0.0-rc.2/govbr-mcp-1.0.0-rc.2-x86_64-unknown-linux-gnu.tar.gz
+curl -fLO https://github.com/p4cs-974/govbr-mcp/releases/download/v1.0.0-rc.2/govbr-mcp-1.0.0-rc.2-x86_64-unknown-linux-gnu.tar.gz.sha256
+```
+
+Até o mantenedor publicar essa release, os links não existem e devolvem erro 404. Nesse caso, o mantenedor entrega os dois arquivos. Baixe-os para a mesma pasta. Se eles vierem dentro de um `.zip` (por exemplo, um artefato do CI), extraia o `.zip` antes:
+
+- `govbr-mcp-1.0.0-rc.2-x86_64-unknown-linux-gnu.tar.gz`
+- `govbr-mcp-1.0.0-rc.2-x86_64-unknown-linux-gnu.tar.gz.sha256`
 
 Confira a integridade antes de usar. Na pasta em que estão os dois arquivos:
 
 ```sh
-sha256sum -c govbr-mcp-1.0.0-rc.1-x86_64-unknown-linux-gnu.tar.gz.sha256
+sha256sum -c govbr-mcp-1.0.0-rc.2-x86_64-unknown-linux-gnu.tar.gz.sha256
 ```
 
 A saída deve terminar com `OK`. Se aparecer `FAILED` ou qualquer outra coisa, não instale.
 
-Extraia o pacote e copie o binário para `~/.local/opt/govbr-mcp/1.0.0-rc.1/`:
+Extraia o pacote e copie o binário para `~/.local/opt/govbr-mcp/1.0.0-rc.2/`:
 
 ```sh
-tar -xzf govbr-mcp-1.0.0-rc.1-x86_64-unknown-linux-gnu.tar.gz
-install -Dm755 govbr-mcp-1.0.0-rc.1-x86_64-unknown-linux-gnu/govbr-mcp ~/.local/opt/govbr-mcp/1.0.0-rc.1/govbr-mcp
+tar -xzf govbr-mcp-1.0.0-rc.2-x86_64-unknown-linux-gnu.tar.gz
+install -Dm755 govbr-mcp-1.0.0-rc.2-x86_64-unknown-linux-gnu/govbr-mcp ~/.local/opt/govbr-mcp/1.0.0-rc.2/govbr-mcp
 ```
+
+O pacote traz o binário `govbr-mcp`, `README.md`, `CHANGELOG.md`, `SECURITY.md`, `LICENSE` e `assets/icon.svg`, o ícone que aparece no topo deste README.
 
 No cliente MCP, use o caminho absoluto do binário. `~` não é expandido em arquivos JSON de configuração, então escreva o caminho completo. Com o usuário `voce`, o exemplo fica assim:
 
@@ -40,7 +50,7 @@ No cliente MCP, use o caminho absoluto do binário. `~` não é expandido em arq
 {
   "mcpServers": {
     "govbr": {
-      "command": "/home/voce/.local/opt/govbr-mcp/1.0.0-rc.1/govbr-mcp",
+      "command": "/home/voce/.local/opt/govbr-mcp/1.0.0-rc.2/govbr-mcp",
       "args": []
     }
   }
@@ -56,7 +66,7 @@ No OpenCode, o servidor fica em `mcp.servers` e `command` é uma lista:
     "servers": {
       "govbr": {
         "type": "local",
-        "command": ["/home/voce/.local/opt/govbr-mcp/1.0.0-rc.1/govbr-mcp"]
+        "command": ["/home/voce/.local/opt/govbr-mcp/1.0.0-rc.2/govbr-mcp"]
       }
     }
   }
@@ -113,7 +123,7 @@ No cliente MCP, use um destes `args`:
 - Com arquivo fixo: `"args": ["--cnis-pdf", "/home/voce/cnis.pdf"]`.
 - Com Browse e seletor: `"args": ["--browse", "--pick-cnis"]`.
 
-Ao receber `initialize`, o servidor responde com `serverInfo.name` igual a `govbr-mcp` e a versão do pacote (nesta release, `1.0.0-rc.1`).
+Ao receber `initialize`, o servidor responde com `serverInfo.name` igual a `govbr-mcp` e a versão do pacote (nesta release, `1.0.0-rc.2`).
 
 ## Remover
 
@@ -122,8 +132,10 @@ Ao receber `initialize`, o servidor responde com `serverInfo.name` igual a `govb
 3. Apague a pasta da versão instalada:
 
    ```sh
-   rm -r ~/.local/opt/govbr-mcp/1.0.0-rc.1
+   rm -r ~/.local/opt/govbr-mcp/1.0.0-rc.2
    ```
+
+   Se essa era a última versão instalada, a pasta `~/.local/opt/govbr-mcp/` fica vazia. Ela pode ser apagada com `rmdir ~/.local/opt/govbr-mcp`, que só funciona com a pasta vazia.
 
 O servidor não cria, não guarda e não lê arquivos próprios. Não há banco de dados nem histórico. Os resultados existem só enquanto o processo roda. Esses passos não removem o Browse, o `zenity` nem o `pdftotext`.
 
@@ -131,7 +143,7 @@ Os passos acima também não apagam o registro de arquivos recentes do GTK. Veja
 
 ## Voltar à versão anterior
 
-A 1.0.0-rc.1 é a primeira versão empacotada, por isso não há pacote anterior guardado. Quem rodou uma versão compilada do código pode apontar `command` de volta para o caminho absoluto desse binário.
+A versão anterior empacotada é a 1.0.0-rc.1, também candidata local e não publicada. Use-a só se você tiver o `.tar.gz` e o `.sha256` dela guardados. Quem rodou uma versão compilada do código pode apontar `command` de volta para o caminho absoluto desse binário.
 
 Antes de trocar de versão, guarde o pacote `.tar.gz` e o `.sha256` de cada versão instalada, não só a pasta. Não apague a versão anterior até a nova funcionar.
 
@@ -242,7 +254,7 @@ Cada chamada é uma nova escolha. O servidor não guarda resultado entre chamada
       "servers": {
         "govbr": {
           "type": "local",
-          "command": ["/home/voce/.local/opt/govbr-mcp/1.0.0-rc.1/govbr-mcp", "--pick-cnis"],
+          "command": ["/home/voce/.local/opt/govbr-mcp/1.0.0-rc.2/govbr-mcp", "--pick-cnis"],
           "timeout": { "execution": 150000 }
         }
       }
@@ -268,10 +280,14 @@ O processo aguarda mensagens MCP por stdio. Para uso normal, instale o binário 
 
 O CI (`.github/workflows/ci.yml`) roda formatação, Clippy com `-D warnings`, testes e build de release com `--locked`. Depois empacota o binário com `.github/release/package.sh` e confere o pacote contra `.github/release/allowlist.txt`. O binário de release tem limite de 25 MiB.
 
-O artefato baixado do CI vem num `.zip` que contém o `.tar.gz` e o `.sha256`. Extraia o `.zip` primeiro e só depois rode `sha256sum -c` sobre o `.sha256`. Um empacotamento local recusa árvore com mudanças em relação ao HEAD. `PACKAGE_ALLOW_DIRTY=1` contorna essa checagem só para teste, e o script avisa ao usar.
+O artefato baixado do CI vem num `.zip` que contém o `.tar.gz` e o `.sha256`. Extraia o `.zip` primeiro e só depois rode `sha256sum -c` sobre o `.sha256`. Um empacotamento local recusa árvore com mudanças em relação ao HEAD. `PACKAGE_ALLOW_DIRTY=1` contorna essa checagem só para teste, e o script avisa ao usar. `.github/release/package_test.sh` testa o script com pacotes sintéticos, sem Cargo e sem binário real.
 
 Use `cargo check --locked` para verificar uma edição sem gerar o executável. Rode `cargo test --locked` e `cargo fmt --check` para validar o projeto. Os testes que geram PDF sintético ou usam o `pdftotext` real precisam dele no PATH (`sudo apt install poppler-utils` no Debian e no Ubuntu). Sem ele, esses testes falham. A ausência da ferramenta é coberta por `reports_missing_pdftotext` em `tests/stdio.rs` e por `missing_pdftotext_is_tool_missing` em `tests/document.rs`. Os testes de seletor usam um Zenity falso. O teste com Zenity real está marcado com `#[ignore]` e exige área de trabalho.
 
 O perfil de desenvolvimento mantém compilação incremental e omite informações de depuração. Para investigar com o depurador, use `CARGO_PROFILE_DEV_DEBUG=1 cargo build --locked`. Isso gera artefatos adicionais.
 
 Confira o tamanho com `du -sh target`. Para liberar espaço sem recompilar as dependências, rode `cargo clean -p govbr-mcp` e depois `cargo build --locked`. O primeiro comando também remove o executável local. Reserve `cargo build --release --locked` para distribuição, pois cria outra árvore de compilação.
+
+## Licença
+
+Este projeto usa a licença MIT. Veja [LICENSE](LICENSE).

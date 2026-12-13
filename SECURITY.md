@@ -2,17 +2,20 @@
 
 ## Versões suportadas
 
-Hoje a única versão em avaliação é a **1.0.0-rc.1**: candidata local e ainda não publicada. Nenhuma versão publicada recebe correções ainda.
+Hoje a única versão em avaliação é a **1.0.0-rc.2**: candidata local e ainda não publicada. A 1.0.0-rc.1, também local e não publicada, foi substituída por ela. Nenhuma versão publicada recebe correções ainda.
 
 ## Como relatar uma vulnerabilidade
 
-Não abra issue pública para relatar vulnerabilidade.
+Não descreva a falha em issue pública.
 
-O canal previsto é o relato privado de vulnerabilidade do GitHub (Security Advisories) no repositório do projeto. O mantenedor ainda precisa confirmar esse canal antes da publicação. Até lá, ele informa o endereço do repositório e o canal.
+- Se o repositório https://github.com/p4cs-974/govbr-mcp mostrar o relato privado de vulnerabilidades (aba **Security**, opção **Report a vulnerability**), use essa opção.
+- Se essa opção não aparecer, abra uma issue pública pedindo apenas um contato privado. Não inclua nenhum detalhe da falha.
+
+O mantenedor ainda não confirmou se o relato privado está ativo no repositório.
 
 ## O que incluir no relato
 
-- A versão (`1.0.0-rc.1`), o sistema e as opções com que o servidor foi iniciado (`--browse`, `--cnis-pdf` ou `--pick-cnis`).
+- A versão (`1.0.0-rc.2`), o sistema e as opções com que o servidor foi iniciado (`--browse`, `--cnis-pdf` ou `--pick-cnis`).
 - Os passos para reproduzir, com dados sintéticos.
 - O resultado esperado e o resultado observado.
 
@@ -44,7 +47,7 @@ Problemas no gov.br, no Meu INSS ou no portal do órgão devem ir aos canais ofi
 Antes de instalar, confira o arquivo com o `.sha256` que acompanha o pacote:
 
 ```sh
-sha256sum -c govbr-mcp-1.0.0-rc.1-x86_64-unknown-linux-gnu.tar.gz.sha256
+sha256sum -c govbr-mcp-1.0.0-rc.2-x86_64-unknown-linux-gnu.tar.gz.sha256
 ```
 
 Instale só se a saída terminar com `OK`.

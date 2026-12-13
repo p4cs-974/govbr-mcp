@@ -1,5 +1,35 @@
 # Changelog
 
+## [1.0.0-rc.2] - 2026-12-13
+
+> Candidato local, não publicado. Ainda não há tag, release publicada nem pacote público. Substitui a 1.0.0-rc.1.
+
+### Corrigido
+
+- Depois que o cliente cancela uma chamada de `cnis_summary` com `--pick-cnis`, inclusive quando expira o tempo limite do próprio cliente (como o `timeout.execution` do OpenCode), o Zenity fechado não fica mais como processo zumbi com o servidor ocioso. Ele é recolhido em instantes. No limite de 120 s do diálogo, o servidor agora espera o Zenity terminar antes de responder.
+
+### Adicionado
+
+- Licença MIT: arquivo `LICENSE` no pacote e `license` no `Cargo.toml`.
+- Ícone `assets/icon.svg` no pacote, para o `README.md` mostrar o ícone também dentro do arquivo.
+- Autoteste offline do script de empacotamento (`.github/release/package_test.sh`), executado no CI antes do empacotamento.
+
+### Alterado
+
+- Canal planejado: GitHub Releases de `p4cs-974/govbr-mcp`. Nada foi publicado ainda.
+- Plataforma confirmada: Linux x86-64, com glibc 2.39 ou mais recente.
+- `.github/release/allowlist.txt` é a única lista de arquivos do pacote. O script copia, confere e recusa o que não estiver nela.
+
+### Pendências antes da publicação
+
+- Aprovação do candidato por Pedro.
+- Instalação do binário por uma segunda pessoa, sem Rust, com a jornada em português e o cancelamento.
+- Conversas em linguagem natural no OpenCode.
+- Jornada autenticada de um titular no Meu INSS.
+- Primeira execução real do CI no GitHub.
+- Confirmação de que o relato privado de vulnerabilidades do GitHub está ativo.
+- Criação da tag e da release.
+
 ## [1.0.0-rc.1] - 2026-12-13
 
 > Candidato local, não publicado. Ainda não há tag, pacote público nem licença.

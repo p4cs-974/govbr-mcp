@@ -9,21 +9,29 @@ readonly BIN_NAME="govbr-mcp"
 readonly TARGET="x86_64-unknown-linux-gnu"
 readonly MAX_BINARY_MIB=25
 readonly ALLOWLIST=".github/release/allowlist.txt"
-readonly DOCS=("CHANGELOG.md" "README.md" "SECURITY.md")
 
 die() {
   echo "package.sh: error: $*" >&2
   exit 1
 }
 
+# Prints the allowlist entries, one per line, without comments or blank lines.
+allowlist_entries() {
+  awk '/^[[:space:]]*(#|$)/ { next } { print }' "$ALLOWLIST"
+}
+
 # Fails when the release inputs are not the committed ones: the archive would then match no commit.
 # Tracked files must equal HEAD, and the inputs must be tracked. Skipped only with PACKAGE_ALLOW_DIRTY=1.
 check_clean_tree() {
   local reasons="" path
+  local -a inputs=(Cargo.toml Cargo.lock "$ALLOWLIST")
   if ! git diff --quiet HEAD --; then
     reasons="tracked files differ from HEAD"
   fi
-  for path in Cargo.toml Cargo.lock README.md CHANGELOG.md SECURITY.md "$ALLOWLIST"; do
+  while IFS= read -r path; do
+    [[ $path == "$BIN_NAME" ]] || inputs+=("$path")
+  done < <(allowlist_entries)
+  for path in "${inputs[@]}"; do
     if ! git ls-files --error-unmatch -- "$path" >/dev/null 2>&1; then
       reasons+="${reasons:+; }$path is not tracked"
     fi
@@ -114,17 +122,26 @@ print(f"initialize ok: {info['name']} {info['version']}")
 PY
 }
 
-# Expected "permissions path" lines for the archive, one per entry, from the allowlist.
+# Expected "permissions path" lines for the archive, derived from the allowlist.
+# One line for the top folder, one per parent folder of an entry (listed once), then one per file.
 expected_entries() {
   local top=$1
-  printf '%s\n' "drwxr-xr-x ${top}/"
-  awk -v top="$top" -v bin="$BIN_NAME" '
-    /^[[:space:]]*(#|$)/ { next }
+  allowlist_entries | awk -v top="$top" -v bin="$BIN_NAME" '
+    BEGIN { print "drwxr-xr-x " top "/" }
     {
+      n = split($0, parts, "/")
+      dir = ""
+      for (i = 1; i < n; i++) {
+        dir = dir parts[i] "/"
+        if (!(dir in seen)) {
+          seen[dir] = 1
+          print "drwxr-xr-x " top "/" dir
+        }
+      }
       mode = ($0 == bin) ? "-rwxr-xr-x" : "-rw-r--r--"
       print mode " " top "/" $0
     }
-  ' "$ALLOWLIST"
+  '
 }
 
 # Compares the tar listing of an archive with the allowlist: exact set, modes, no links.
@@ -142,6 +159,24 @@ verify_archive() {
   if ! diff <(printf '%s\n' "$expected") <(printf '%s\n' "$actual"); then
     die "archive contents differ from $ALLOWLIST (left: expected, right: archive)"
   fi
+}
+
+# Copies the binary and every allowlisted file into <staging>/<top>, with exact modes.
+# install sets modes exactly, so the umask of the runner does not leak into the archive.
+stage_release() {
+  local binary=$1 staging=$2 top=$3 entry sub
+  install -d -m 0755 "$staging/$top"
+  while IFS= read -r entry; do
+    if [[ $entry == "$BIN_NAME" ]]; then
+      install -m 0755 "$binary" "$staging/$top/$entry"
+      continue
+    fi
+    sub=${entry%/*}
+    if [[ $sub != "$entry" ]]; then
+      install -d -m 0755 "$staging/$top/$sub"
+    fi
+    install -m 0644 "$entry" "$staging/$top/$entry"
+  done < <(allowlist_entries)
 }
 
 # Builds the archive from the staging directory with fixed owner, order, mtime and gzip header.
@@ -173,10 +208,17 @@ main() {
   [[ "$lock_version" == "$version" ]] \
     || die "Cargo.lock has govbr-mcp $lock_version, Cargo.toml has $version (run cargo update -p $BIN_NAME)"
 
-  local doc
-  for doc in "${DOCS[@]}"; do
-    [[ -f $doc ]] || die "missing $doc"
-  done
+  # The allowlist must name the binary, and every other entry must be a regular file in the checkout.
+  local entry has_binary=0
+  while IFS= read -r entry; do
+    if [[ $entry == "$BIN_NAME" ]]; then
+      has_binary=1
+    elif [[ ! -f $entry || -L $entry ]]; then
+      die "missing or not a regular file: $entry (listed in $ALLOWLIST)"
+    fi
+  done < <(allowlist_entries)
+  (( has_binary )) || die "$ALLOWLIST does not list $BIN_NAME"
+
   local version_re=${version//./\\.} headings
   headings=$(grep -E '^#+' CHANGELOG.md || true)
   grep -Eq "(^|[^0-9A-Za-z.+-])${version_re}([^0-9A-Za-z.+-]|\$)" <<< "$headings" \
@@ -205,14 +247,8 @@ main() {
   STAGING=$(mktemp -d)
   trap 'rm -rf -- "${STAGING:-}"' EXIT
 
-  # install sets modes exactly, so the umask of the runner does not leak into the archive.
-  install -d -m 0755 "$STAGING/$name"
   mkdir -p "$outdir"
-  install -m 0755 "$binary" "$STAGING/$name/$BIN_NAME"
-  local f
-  for f in "${DOCS[@]}"; do
-    install -m 0644 "$f" "$STAGING/$name/$f"
-  done
+  stage_release "$binary" "$STAGING" "$name"
 
   local archive="$outdir/$archive_file"
   rm -f -- "$archive" "$archive.sha256"
