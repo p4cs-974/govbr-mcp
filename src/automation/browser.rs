@@ -171,18 +171,19 @@ impl BrowseDriver {
                 .any(|t| t.starts_with("Warning: Domain allowlist"));
 
             if result.is_error == Some(true) {
-                if drift_blocked || texts.iter().any(|t| t.contains("blocked navigate")) {
+                let line = first_error_line(&texts);
+                if drift_blocked || line.contains("blocked navigate") {
                     self.dirty_busy = false;
                     return Ok(RunOutput {
                         value: Value::Null,
                         drift_blocked: true,
                     });
                 }
-                if is_tab_lost(&self.tab_id, &texts) {
+                if is_tab_lost(&self.tab_id, line) {
                     self.dirty_busy = false;
                     return Err(DriveError::TabLost);
                 }
-                if texts.iter().any(|t| t.contains("is busy")) {
+                if line.contains("is busy") {
                     if was_dirty
                         && tokio::time::timeout_at(deadline, tokio::time::sleep(BUSY_RETRY_DELAY))
                             .await
@@ -196,7 +197,7 @@ impl BrowseDriver {
                     self.dirty_busy = false;
                     return Err(DriveError::Protocol);
                 }
-                if is_execute_timeout(&texts) {
+                if is_execute_timeout(line) {
                     self.dirty_busy = false;
                     return Err(DriveError::Timeout);
                 }
@@ -257,10 +258,11 @@ impl Driver for BrowseDriver {
                 .iter()
                 .filter_map(|c| c.as_text().map(|t| t.text.as_str()))
                 .collect();
-            if is_tab_lost(&self.tab_id, &texts) {
+            let line = first_error_line(&texts);
+            if is_tab_lost(&self.tab_id, line) {
                 return Err(DriveError::TabLost);
             }
-            if is_disconnected_browser(&texts) {
+            if is_disconnected_browser(line) {
                 return Err(DriveError::Unavailable);
             }
             return Err(DriveError::Protocol);
@@ -338,30 +340,53 @@ async fn kill_and_reap(child: &mut Child) {
     let _ = tokio::time::timeout(REAP_LIMIT, child.wait()).await;
 }
 
-fn is_tab_lost(tab_id: &str, texts: &[&str]) -> bool {
+/// Linha de erro do Browse: a primeira linha do item 0, sem o prefixo `tab: <dígitos>[ (also used: …)]\n\n`.
+/// Seções `Console:` / `Page:` e avisos que vêm depois nunca entram na classificação.
+fn error_line(text: &str) -> &str {
+    let body = match text.strip_prefix("tab: ") {
+        Some(rest) => {
+            let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+            if digits == 0 {
+                return "";
+            }
+            let mut after = &rest[digits..];
+            if after.starts_with(" (also used: ") {
+                match after.find('\n') {
+                    Some(idx) => after = &after[idx..],
+                    None => return "",
+                }
+            }
+            match after.strip_prefix("\n\n") {
+                Some(body) => body,
+                None => return "",
+            }
+        }
+        None => text,
+    };
+    body.lines().next().unwrap_or("")
+}
+
+fn first_error_line<'a>(texts: &[&'a str]) -> &'a str {
+    texts.first().map_or("", |t| error_line(t))
+}
+
+fn is_tab_lost(tab_id: &str, line: &str) -> bool {
     let quoted = format!("`{tab_id}` is gone");
     let bare = format!("{tab_id} is gone");
-    texts
-        .iter()
-        .any(|t| t.contains(&quoted) || t.contains(&bare) || t.contains("No tab has the id"))
+    line.contains(&quoted) || line.contains(&bare) || line.contains("No tab has the id")
 }
 
-fn is_execute_timeout(texts: &[&str]) -> bool {
-    texts.iter().any(|t| {
-        let lower = t.to_ascii_lowercase();
-        lower.contains("timed out") || t.contains("TimeoutError")
-    })
+fn is_execute_timeout(line: &str) -> bool {
+    line.to_ascii_lowercase().contains("timed out") || line.contains("TimeoutError")
 }
 
-fn is_disconnected_browser(texts: &[&str]) -> bool {
-    texts.iter().any(|t| {
-        let lower = t.to_ascii_lowercase();
-        lower.contains("not connected")
-            || lower.contains("no browser")
-            || lower.contains("extension")
-            || lower.contains("relay")
-            || lower.contains("pair")
-    })
+fn is_disconnected_browser(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.contains("not connected")
+        || lower.contains("no browser")
+        || lower.contains("extension")
+        || lower.contains("relay")
+        || lower.contains("pair")
 }
 
 /// Extrai só o JSON após `tab: <dígitos>[ (also used: ...)]\n\nGOVBR:`.
@@ -756,6 +781,149 @@ mod tests {
             driver.run_code("observe", 5000).await.err(),
             Some(DriveError::Protocol)
         );
+    }
+
+    #[test]
+    fn error_line_is_first_line_of_item_zero_after_tab_prefix() {
+        assert_eq!(error_line("tab: 12\n\nError: a\nstack"), "Error: a");
+        assert_eq!(
+            error_line("tab: 12 (also used: 3)\n\nNo tab has the id x"),
+            "No tab has the id x"
+        );
+        assert_eq!(error_line("tab: x\n\nError: a"), "");
+        assert_eq!(error_line("tab: 12\nError: a"), "");
+        assert_eq!(
+            error_line("Relay is not connected"),
+            "Relay is not connected"
+        );
+    }
+
+    #[tokio::test]
+    async fn console_and_page_sections_never_change_classification() {
+        let noise = "\n\nConsole:\nis gone\n`govbr-mcp-cnis-4242` is gone\nNo tab has the id `govbr-mcp-cnis-4242`\nis busy\nblocked navigate\ntimed out\nTimeoutError\n\nPage: moved from https://meu.inss.gov.br/a to https://meu.inss.gov.br/b; 1 navigation (`govbr-mcp-cnis-4242` is gone)";
+
+        // Erro real sem classificação própria + seções com as frases de erro: Protocol, sem drift.
+        let fake = FakeBrowse::with_execute_reply(CallToolResult::error(vec![ContentBlock::text(
+            format!("tab: 123\n\nError: synthetic boom{noise}"),
+        )]));
+        let mut driver = connect_fake(fake).await;
+        assert_eq!(
+            driver.run_code("observe", 5000).await.err(),
+            Some(DriveError::Protocol)
+        );
+
+        // Mesmo com as frases em itens separados: não viram drift nem TabLost.
+        let fake_items = FakeBrowse::with_execute_reply(CallToolResult::error(vec![
+            ContentBlock::text("tab: 123\n\nError: synthetic boom"),
+            ContentBlock::text(
+                "Page: moved from https://meu.inss.gov.br/a to https://meu.inss.gov.br/b; blocked navigate, `govbr-mcp-cnis-4242` is gone",
+            ),
+            ContentBlock::text("Console:\nNo tab has the id `govbr-mcp-cnis-4242`\nTimeoutError"),
+        ]));
+        let mut driver_items = connect_fake(fake_items).await;
+        assert_eq!(
+            driver_items.run_code("observe", 5000).await.err(),
+            Some(DriveError::Protocol)
+        );
+
+        // Sucesso com Console: que contém frases de erro: resultado normal, sem drift.
+        let fake_ok = FakeBrowse::with_execute_reply(CallToolResult::success(vec![
+            ContentBlock::text(format!("tab: 123\n\nGOVBR:{{\"o\":\"blank\"}}{noise}")),
+            ContentBlock::text(
+                "Page: moved from https://meu.inss.gov.br/a to https://meu.inss.gov.br/b; Warning: Domain allowlist",
+            ),
+        ]));
+        let mut driver_ok = connect_fake(fake_ok).await;
+        let out = driver_ok.run_code("observe", 5000).await.unwrap();
+        assert_eq!(out.value, json!({ "o": "blank" }));
+        assert!(!out.drift_blocked);
+
+        // A linha de erro real continua classificando, mesmo com ruído depois dela.
+        let cases: [(&str, Option<DriveError>); 3] = [
+            (
+                "tab: 123\n\nError: `govbr-mcp-cnis-4242` is gone (closed).\n\nConsole:\nis busy",
+                Some(DriveError::TabLost),
+            ),
+            (
+                "tab: 123 (also used: 456)\n\nError: `govbr-mcp-cnis-4242` is gone (closed).",
+                Some(DriveError::TabLost),
+            ),
+            (
+                "tab: 123\n\nError: execute timed out after 12000 ms\n\nConsole:\n`govbr-mcp-cnis-4242` is gone",
+                Some(DriveError::Timeout),
+            ),
+        ];
+        for (msg, expected) in cases {
+            let fake =
+                FakeBrowse::with_execute_reply(CallToolResult::error(vec![ContentBlock::text(
+                    msg,
+                )]));
+            let mut driver = connect_fake(fake).await;
+            assert_eq!(
+                driver.run_code("observe", 5000).await.err(),
+                expected,
+                "{msg}"
+            );
+        }
+
+        let fake_blocked = FakeBrowse::with_execute_reply(CallToolResult::error(vec![
+            ContentBlock::text(
+                "tab: 123\n\nError: browse blocked navigate: tab 123 has a domain allowlist\n\nConsole:\n`govbr-mcp-cnis-4242` is gone",
+            ),
+        ]));
+        let mut driver_blocked = connect_fake(fake_blocked).await;
+        let blocked = driver_blocked.run_code("goto", 5000).await.unwrap();
+        assert!(blocked.drift_blocked);
+        assert_eq!(blocked.value, Value::Null);
+
+        // Open: frases de Console: na resposta do `tabs new` não viram TabLost nem Unavailable.
+        let fake_open = FakeBrowse::with_tabs_reply(CallToolResult::error(vec![
+            ContentBlock::text("invalid arguments"),
+            ContentBlock::text(
+                "Console:\nNo tab has the id `govbr-mcp-cnis-4242`\nRelay is not connected",
+            ),
+        ]));
+        let mut driver_open = connect_fake(fake_open).await;
+        assert_eq!(
+            driver_open.open(ENTRY_URL, &[]).await,
+            Err(DriveError::Protocol)
+        );
+    }
+
+    #[tokio::test]
+    async fn first_error_line_and_tab_id_scoped_is_tab_lost_combine() {
+        let fake_lost =
+            FakeBrowse::with_execute_reply(CallToolResult::error(vec![ContentBlock::text(
+                "tab: 123\n\nError: `govbr-mcp-cnis-4242` is gone\n\nConsole:\nis busy",
+            )]));
+        let mut driver_lost = connect_fake(fake_lost).await;
+        assert_eq!(
+            driver_lost.run_code("observe", 5000).await.err(),
+            Some(DriveError::TabLost)
+        );
+
+        let fake_generic = FakeBrowse::with_execute_reply(CallToolResult::error(vec![
+            ContentBlock::text(
+                "tab: 123\n\nError: something is gone\n\nConsole:\nNo tab has the id `govbr-mcp-cnis-4242`",
+            ),
+        ]));
+        let mut driver_generic = connect_fake(fake_generic).await;
+        assert_eq!(
+            driver_generic.run_code("observe", 5000).await.err(),
+            Some(DriveError::Protocol)
+        );
+    }
+
+    #[tokio::test]
+    async fn drift_comes_only_from_domain_allowlist_warning_items() {
+        let fake = FakeBrowse::with_execute_reply(CallToolResult::success(vec![
+            ContentBlock::text("tab: 123\n\nGOVBR:{\"k\":\"clicked\"}"),
+            ContentBlock::text("Console:\nWarning: Domain allowlist: tab 123 started to navigate"),
+        ]));
+        let mut driver = connect_fake(fake).await;
+        let out = driver.run_code("click", 5000).await.unwrap();
+        assert!(!out.drift_blocked);
+        assert_eq!(out.value, json!({ "k": "clicked" }));
     }
 
     #[tokio::test]

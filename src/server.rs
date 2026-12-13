@@ -236,13 +236,7 @@ impl GovBr {
         let result = match &self.automation {
             Some(automation) => tokio::select! {
                 res = automation.handle(p) => res,
-                _ = ctx.ct.cancelled() => AutomationResult {
-                    status: Status::Stopped,
-                    screen: Screen::None,
-                    download: DownloadState::None,
-                    acted: false,
-                    message: message(Status::Stopped),
-                },
+                _ = ctx.ct.cancelled() => automation.cancelled(),
             },
             None => AutomationResult {
                 status: Status::NotStarted,

@@ -5,7 +5,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use schemars::JsonSchema;
@@ -161,6 +161,8 @@ pub enum Status {
     Failed,
     /// Automação encerrada. Repetir stop não faz nada.
     Stopped,
+    /// O cliente cancelou a chamada antes de terminar. A sessão continua como estava.
+    Cancelled,
 }
 
 /// Mensagem fixa de cada situação. Diz ao agente o que contar ao usuário e o próximo passo.
@@ -173,7 +175,7 @@ pub fn message(status: Status) -> &'static str {
             "Não foi possível usar o navegador para a automação. Peça ao usuário para conferir se o Anomaly Browse está instalado e conectado; depois chame action start de novo."
         }
         Status::Busy => {
-            "Outra chamada da automação ainda está em andamento. Espere um pouco e chame action status para ver em que etapa ela está. Não repita cliques."
+            "Outra chamada da automação ainda está em andamento. Chame action status para conferir a última etapa sem esperar ou, quando ela terminar, chame action resume para ver a tela atual. Não repita cliques."
         }
         Status::InvalidRequest => {
             "Pedido inválido: choice só vale com action download, e download exige choice; salary_confirmed só vale com a opção de remunerações. Corrija os parâmetros. Nada foi clicado."
@@ -209,25 +211,28 @@ pub fn message(status: Status) -> &'static str {
             "Um download já foi pedido nesta sessão. Nada foi clicado de novo. Peça ao usuário para conferir localmente os downloads do navegador. Não peça outro download nem use stop e start para repetir o clique. Se o PDF não estiver lá, o próprio usuário pode clicar na opção na janela aberta pelo govbr-mcp."
         }
         Status::AmbiguousControl => {
-            "Um controle necessário aparece mais de uma vez na página, ou mudou durante a verificação. O govbr-mcp não clicou nesse controle. Chame cnis_automation com action status; se persistir, peça ao usuário para seguir manualmente na janela aberta pelo govbr-mcp."
+            "Um controle necessário aparece mais de uma vez na página, ou mudou durante a verificação. O govbr-mcp não clicou nesse controle. Chame cnis_automation com action resume para ver a tela atual; se persistir, peça ao usuário para seguir manualmente na janela aberta pelo govbr-mcp."
         }
         Status::UnrecognizedScreen => {
             "A página do Meu INSS não é uma das telas conhecidas, ou o govbr-mcp atingiu o limite de passos. Peça ao usuário para conferir a janela aberta pelo govbr-mcp e seguir manualmente, se precisar. Não tente adivinhar a próxima tela."
         }
         Status::UntrustedOrigin => {
-            "A janela saiu das páginas permitidas (Meu INSS e entrada do gov.br), então o govbr-mcp parou de agir. Peça ao usuário para conferir a janela aberta pelo govbr-mcp. Não chame resume automaticamente."
+            "A janela foi levada para uma página fora do Meu INSS e da entrada do gov.br, ou o próximo controle levaria para fora dessas páginas; nesse caso o govbr-mcp não clicou. Nada mais é feito automaticamente. Depois que o usuário voltar ao Meu INSS na janela aberta pelo govbr-mcp, chame cnis_automation com action resume; se ele preferir parar, chame action stop. Não chame resume por conta própria."
         }
         Status::TabLost => {
             "A janela aberta pelo govbr-mcp foi fechada e a sessão foi encerrada. Para recomeçar, chame cnis_automation com action start."
         }
         Status::TimedOut => {
-            "Uma operação no navegador demorou demais. A sessão continua aberta. Chame cnis_automation com action status antes de qualquer nova ação."
+            "Uma operação no navegador demorou demais. A sessão continua aberta. Chame cnis_automation com action resume para ver a tela atual, antes de qualquer nova ação."
         }
         Status::Failed => {
-            "O navegador devolveu um erro inesperado. A sessão continua aberta. Chame cnis_automation com action status; se o erro voltar, peça ao usuário para conferir o navegador e, se preciso, chame action stop e depois action start."
+            "O navegador devolveu um erro inesperado. A sessão continua aberta. Chame cnis_automation com action resume para ver a tela atual; se o erro voltar, peça ao usuário para conferir o navegador e, se preciso, chame action stop e depois action start."
         }
         Status::Stopped => {
-            "A automação foi encerrada e a janela aberta pelo govbr-mcp foi fechada. Não abra uma nova sessão para repetir um download já pedido; chame action start só se o usuário pedir um novo extrato."
+            "A automação foi encerrada. O govbr-mcp pediu ao navegador para fechar a janela aberta por ele. Não abra uma nova sessão para repetir um download já pedido; chame action start só se o usuário pedir um novo extrato."
+        }
+        Status::Cancelled => {
+            "A chamada foi cancelada antes de terminar, e o navegador pode ter mudado; nada foi fechado. Use action status para conferir o último estado conhecido, action resume para retomar da tela atual ou action stop para encerrar."
         }
     }
 }
@@ -278,19 +283,49 @@ pub(crate) type Launch<D> =
 pub(crate) type Confirm =
     Arc<dyn Fn() -> Pin<Box<dyn Future<Output = SalaryConsent> + Send>> + Send + Sync>;
 
-const MAX_RESUME_STEPS: usize = 6;
+/// Passos de observação por chamada: uma observação por passo, e cada ação no máximo uma vez.
+const MAX_RESUME_STEPS: usize = 4;
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 
 struct Session<D> {
     driver: D,
+    /// true depois que o open da aba concluiu. Um start ou resume cancelado antes disso tenta abrir de novo.
+    opened: bool,
     authenticated_seen: bool,
     screen: Screen,
     download: DownloadState,
     last_status: Status,
 }
 
+/// Última situação conhecida, lida sem o lock da sessão (`status` nunca espera).
+#[derive(Clone, Copy)]
+struct Snapshot {
+    status: Status,
+    screen: Screen,
+    download: DownloadState,
+}
+
+impl Default for Snapshot {
+    fn default() -> Self {
+        Self {
+            status: Status::NotStarted,
+            screen: Screen::None,
+            download: DownloadState::None,
+        }
+    }
+}
+
+impl Snapshot {
+    fn result(self, acted: bool) -> AutomationResult {
+        result(self.status, self.screen, self.download, acted)
+    }
+}
+
 pub(crate) struct Engine<D> {
     state: Arc<Mutex<Option<Session<D>>>>,
+    snapshot: Arc<StdMutex<Snapshot>>,
+    /// Escolhas já pedidas neste processo, com a situação do download. Sobrevive a stop, start e TabLost.
+    downloads: Arc<StdMutex<Vec<(Choice, DownloadState)>>>,
     launch: Launch<D>,
     destinations: Arc<Destinations>,
     confirm: Confirm,
@@ -300,6 +335,8 @@ impl<D> Clone for Engine<D> {
     fn clone(&self) -> Self {
         Self {
             state: Arc::clone(&self.state),
+            snapshot: Arc::clone(&self.snapshot),
+            downloads: Arc::clone(&self.downloads),
             launch: Arc::clone(&self.launch),
             destinations: Arc::clone(&self.destinations),
             confirm: Arc::clone(&self.confirm),
@@ -307,10 +344,25 @@ impl<D> Clone for Engine<D> {
     }
 }
 
+/// Travas de std só guardam valores copiados; um pânico anterior não as deixa inutilizáveis.
+fn locked<T>(m: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Passos já feitos numa chamada de resume: cada alvo vale uma vez.
+#[derive(Default)]
+struct CallLatch {
+    shortcut: bool,
+    search: bool,
+    baixar: bool,
+}
+
 impl<D: Driver> Engine<D> {
     pub(crate) fn new(launch: Launch<D>, destinations: Destinations, confirm: Confirm) -> Self {
         Self {
             state: Arc::new(Mutex::new(None)),
+            snapshot: Arc::new(StdMutex::new(Snapshot::default())),
+            downloads: Arc::new(StdMutex::new(Vec::new())),
             launch,
             destinations: Arc::new(destinations),
             confirm,
@@ -318,6 +370,15 @@ impl<D: Driver> Engine<D> {
     }
 
     pub(crate) async fn handle(&self, p: AutomationParams) -> AutomationResult {
+        if p.action == Action::Status {
+            // `status` nunca espera o lock nem toca no navegador.
+            let snap = *locked(&self.snapshot);
+            return match validate_params(&p, snap.screen, snap.download) {
+                Some(invalid) => invalid,
+                None => snap.result(false),
+            };
+        }
+
         let Ok(mut guard) = self.state.try_lock() else {
             return result(Status::Busy, Screen::None, DownloadState::None, false);
         };
@@ -331,11 +392,8 @@ impl<D: Driver> Engine<D> {
             return invalid;
         }
 
-        match p.action {
-            Action::Status => match guard.as_ref() {
-                None => result(Status::NotStarted, Screen::None, DownloadState::None, false),
-                Some(s) => result(s.last_status, s.screen, s.download, false),
-            },
+        let res = match p.action {
+            Action::Status => unreachable!("Status handled before try_lock"),
             Action::Stop => {
                 if let Some(mut session) = guard.take() {
                     let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, session.driver.close()).await;
@@ -346,17 +404,23 @@ impl<D: Driver> Engine<D> {
                 }
             }
             Action::Start => self.handle_start(&mut guard).await,
-            Action::Resume => {
-                if guard.is_none() {
-                    return result(Status::NotStarted, Screen::None, DownloadState::None, false);
-                }
-                self.run_resume(&mut guard, false).await
-            }
+            Action::Resume => self.handle_resume(&mut guard).await,
             Action::Download => {
                 let choice = p.choice.expect("validated Some(choice) for Download");
                 self.handle_download(&mut guard, choice).await
             }
+        };
+        self.publish(&guard);
+        res
+    }
+
+    /// Resposta de uma chamada cancelada pelo cliente. Não mexe na sessão nem no navegador.
+    pub(crate) fn cancelled(&self) -> AutomationResult {
+        Snapshot {
+            status: Status::Cancelled,
+            ..*locked(&self.snapshot)
         }
+        .result(false)
     }
 
     pub(crate) async fn shutdown(&self) {
@@ -368,43 +432,98 @@ impl<D: Driver> Engine<D> {
             let _ = tokio::time::timeout_at(deadline, session.driver.close()).await;
             drop(session);
         }
+        self.publish(&guard);
+    }
+
+    /// Copia a situação da sessão para a leitura sem lock (`status`, `cancelled`).
+    fn publish(&self, slot: &Option<Session<D>>) {
+        let snap = match slot {
+            Some(s) => Snapshot {
+                status: s.last_status,
+                screen: s.screen,
+                download: s.download,
+            },
+            None => Snapshot::default(),
+        };
+        *locked(&self.snapshot) = snap;
+    }
+
+    fn latched(&self, choice: Choice) -> Option<DownloadState> {
+        locked(&self.downloads)
+            .iter()
+            .find(|(c, _)| *c == choice)
+            .map(|(_, state)| *state)
+    }
+
+    fn set_latch(&self, choice: Choice, state: DownloadState) {
+        let mut list = locked(&self.downloads);
+        match list.iter_mut().find(|(c, _)| *c == choice) {
+            Some(entry) => entry.1 = state,
+            None => list.push((choice, state)),
+        }
+    }
+
+    /// Só usado quando a prova de que não houve clique existe (not_unique, untrusted_target ou origem errada).
+    fn clear_latch(&self, choice: Choice) {
+        locked(&self.downloads).retain(|(c, _)| *c != choice);
     }
 
     async fn handle_start(&self, slot: &mut Option<Session<D>>) -> AutomationResult {
-        if slot.is_some() {
-            return self.run_resume(slot, false).await;
+        if slot.is_none() {
+            let Ok(driver) = (self.launch)().await else {
+                return result(
+                    Status::BrowserUnavailable,
+                    Screen::None,
+                    DownloadState::None,
+                    false,
+                );
+            };
+            // O status inicial é trocado por finish_session antes de qualquer resposta.
+            *slot = Some(Session {
+                driver,
+                opened: false,
+                authenticated_seen: false,
+                screen: Screen::None,
+                download: DownloadState::None,
+                last_status: Status::NotStarted,
+            });
         }
 
-        let Ok(driver) = (self.launch)().await else {
-            return result(
-                Status::BrowserUnavailable,
-                Screen::None,
-                DownloadState::None,
-                false,
-            );
-        };
+        // Sessão já aberta: start age como resume. Sessão guardada sem open concluído (o start
+        // anterior foi cancelado) abre a aba de novo, com o mesmo driver e o mesmo id.
+        if slot.as_ref().is_some_and(|s| s.opened) {
+            return self.run_resume(slot, false).await;
+        }
+        self.open_session(slot).await
+    }
 
+    async fn handle_resume(&self, slot: &mut Option<Session<D>>) -> AutomationResult {
+        let Some(session) = slot.as_ref() else {
+            return result(Status::NotStarted, Screen::None, DownloadState::None, false);
+        };
+        if !session.opened {
+            return self.open_session(slot).await;
+        }
+        self.run_resume(slot, false).await
+    }
+
+    /// Abre a aba no endereço de entrada. Sucesso ou Timeout mantém a sessão; outras falhas encerram.
+    async fn open_session(&self, slot: &mut Option<Session<D>>) -> AutomationResult {
         let allowed = self.destinations.allowed_origins();
-        let mut session = Session {
-            driver,
-            authenticated_seen: false,
-            screen: Screen::None,
-            download: DownloadState::None,
-            last_status: Status::NotStarted,
-        };
-
-        let open_res = session
+        let open_res = slot
+            .as_mut()
+            .expect("session stored before open")
             .driver
             .open(&self.destinations.entry_url, &allowed)
             .await;
 
         match open_res {
             Ok(()) => {
-                *slot = Some(session);
+                slot.as_mut().expect("session stored before open").opened = true;
                 self.run_resume(slot, true).await
             }
             Err(DriveError::Unavailable) => {
-                drop(session);
+                drop(slot.take());
                 result(
                     Status::BrowserUnavailable,
                     Screen::None,
@@ -413,18 +532,16 @@ impl<D: Driver> Engine<D> {
                 )
             }
             Err(DriveError::TabLost) => {
-                drop(session);
+                drop(slot.take());
                 result(Status::TabLost, Screen::None, DownloadState::None, false)
             }
             Err(DriveError::Timeout) => {
-                *slot = Some(session);
-                finish_session(
-                    slot.as_mut().expect("session stored on timeout"),
-                    Status::TimedOut,
-                    false,
-                )
+                let s = slot.as_mut().expect("session stored before open");
+                s.opened = true;
+                finish_session(s, Status::TimedOut, false)
             }
             Err(DriveError::Protocol) => {
+                let mut session = slot.take().expect("session stored before open");
                 let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, session.driver.close()).await;
                 drop(session);
                 result(Status::Failed, Screen::None, DownloadState::None, false)
@@ -449,7 +566,7 @@ impl<D: Driver> Engine<D> {
             }
         }
         let mut acted = initial_acted;
-        let mut searched_this_call = false;
+        let mut latch = CallLatch::default();
 
         for _ in 0..MAX_RESUME_STEPS {
             let obs_res = slot
@@ -463,20 +580,22 @@ impl<D: Driver> Engine<D> {
                 Err(res) => return res,
             };
 
-            let session = slot.as_mut().expect("session exists");
-            if let Some(res) = map_non_portal(session, obs.origin, acted) {
-                return res;
-            }
+            let next_script = {
+                let session = slot.as_mut().expect("session exists");
+                if let Some(res) = map_non_portal(session, obs.origin, acted) {
+                    return res;
+                }
 
-            let c = obs.counts;
-            let next_script = match classify_portal_for_resume(session, c, &mut searched_this_call)
-            {
-                ResumeStep::Stop(status) => return finish_session(session, status, acted),
-                ResumeStep::Run(script) => {
-                    session.last_status = Status::ChoiceNotReady;
-                    script
+                let c = obs.counts;
+                match classify_portal_for_resume(session, c, &mut latch) {
+                    ResumeStep::Stop(status) => return finish_session(session, status, acted),
+                    ResumeStep::Run(script) => {
+                        session.last_status = Status::ChoiceNotReady;
+                        script
+                    }
                 }
             };
+            self.publish(slot);
 
             let click_res = slot
                 .as_mut()
@@ -486,7 +605,8 @@ impl<D: Driver> Engine<D> {
                 .await;
             let click_out = match click_res {
                 Ok(out) => out,
-                Err(err) => return handle_driver_error(slot, err, acted),
+                // Erro de um script de ação: o clique pode ter sido enviado.
+                Err(err) => return handle_driver_error(slot, err, true),
             };
             if click_out.drift_blocked {
                 if matches!(
@@ -511,6 +631,12 @@ impl<D: Driver> Engine<D> {
                     let session = slot.as_mut().expect("session exists");
                     return finish_session(session, Status::AmbiguousControl, acted);
                 }
+                ClickOutcome::UntrustedTarget => {
+                    // Nada foi clicado: o alvo levaria para fora das origens permitidas.
+                    let session = slot.as_mut().expect("session exists");
+                    session.screen = Screen::Untrusted;
+                    return finish_session(session, Status::UntrustedOrigin, acted);
+                }
                 ClickOutcome::WrongOrigin => {}
             }
         }
@@ -524,19 +650,44 @@ impl<D: Driver> Engine<D> {
         slot: &mut Option<Session<D>>,
         choice: Choice,
     ) -> AutomationResult {
-        let Some(session) = slot.as_mut() else {
-            return result(Status::NotStarted, Screen::None, DownloadState::None, false);
-        };
-        if session.download != DownloadState::None {
-            return result(
-                Status::DownloadAlreadyRequested,
-                session.screen,
-                session.download,
-                false,
-            );
+        {
+            let Some(session) = slot.as_ref() else {
+                return result(Status::NotStarted, Screen::None, DownloadState::None, false);
+            };
+            if !session.opened {
+                return result(
+                    Status::ChoiceNotReady,
+                    Screen::None,
+                    DownloadState::None,
+                    false,
+                );
+            }
+            if session.download != DownloadState::None {
+                return result(
+                    Status::DownloadAlreadyRequested,
+                    session.screen,
+                    session.download,
+                    false,
+                );
+            }
+            // Escolha já pedida em outra sessão deste processo: nada é clicado de novo.
+            // Mantemos session.download == None e session.last_status intacto para outra escolha.
+            if let Some(state) = self.latched(choice) {
+                return result(
+                    Status::DownloadAlreadyRequested,
+                    session.screen,
+                    state,
+                    false,
+                );
+            }
         }
 
-        let obs_res = session.driver.run(&Script::Observe).await;
+        let obs_res = slot
+            .as_mut()
+            .expect("session exists")
+            .driver
+            .run(&Script::Observe)
+            .await;
         let obs = match parse_observe_output(slot, obs_res, false) {
             Ok(obs) => obs,
             Err(res) => return res,
@@ -554,11 +705,13 @@ impl<D: Driver> Engine<D> {
         }
         {
             let session = slot.as_mut().expect("session exists");
-            // Mark download requested BEFORE awaiting the click so request cancellation mid-flight
-            // can never permit a second click.
+            // Marca o pedido ANTES do clique, na sessão e no processo, para que um cancelamento
+            // no meio do clique nunca permita um segundo clique.
             session.download = DownloadState::RequestedUnverified;
             session.last_status = Status::DownloadRequestedUnverified;
         }
+        self.set_latch(choice, DownloadState::RequestedUnverified);
+        self.publish(slot);
 
         let click_res = slot
             .as_mut()
@@ -568,6 +721,7 @@ impl<D: Driver> Engine<D> {
             .await;
         let click_out = match click_res {
             Ok(out) => out,
+            // Erro de um script de clique: o clique pode ter sido enviado.
             Err(err) => return handle_driver_error(slot, err, true),
         };
         if click_out.drift_blocked {
@@ -590,18 +744,38 @@ impl<D: Driver> Engine<D> {
                     session.download = DownloadState::RequestedUnverified;
                     Status::DownloadRequestedUnverified
                 };
+                self.set_latch(choice, session.download);
                 finish_session(session, status, true)
             }
             ClickOutcome::NotUnique(_) => {
+                // Prova de que não houve clique: a escolha pode ser pedida de novo.
+                self.clear_latch(choice);
                 let session = slot.as_mut().expect("session exists");
                 session.download = DownloadState::None;
                 finish_session(session, Status::AmbiguousControl, false)
             }
-            ClickOutcome::WrongOrigin => {
+            ClickOutcome::UntrustedTarget => {
+                // Nada foi clicado: a escolha pode ser pedida de novo, como em not_unique.
+                self.clear_latch(choice);
                 let session = slot.as_mut().expect("session exists");
                 session.download = DownloadState::None;
-                session.last_status = Status::ChoiceNotReady;
-                let obs_res = session.driver.run(&Script::Observe).await;
+                session.screen = Screen::Untrusted;
+                finish_session(session, Status::UntrustedOrigin, false)
+            }
+            ClickOutcome::WrongOrigin => {
+                self.clear_latch(choice);
+                {
+                    let session = slot.as_mut().expect("session exists");
+                    session.download = DownloadState::None;
+                    session.last_status = Status::ChoiceNotReady;
+                }
+                self.publish(slot);
+                let obs_res = slot
+                    .as_mut()
+                    .expect("session exists")
+                    .driver
+                    .run(&Script::Observe)
+                    .await;
                 let obs = match parse_observe_output(slot, obs_res, false) {
                     Ok(obs) => obs,
                     Err(res) => return res,
@@ -716,16 +890,24 @@ fn parse_observe_output<D>(
 fn classify_portal_for_resume<D>(
     session: &mut Session<D>,
     c: Counts,
-    searched_this_call: &mut bool,
+    latch: &mut CallLatch,
 ) -> ResumeStep {
+    // Só o portal sem link de entrada prova que o usuário já esteve logado (clicar não prova nada).
+    let portal_content = u16::from(c.shortcut)
+        + u16::from(c.search)
+        + u16::from(c.baixar)
+        + u16::from(c.vc)
+        + u16::from(c.vcr)
+        + u16::from(c.ano);
+    if c.entrar == 0 && portal_content > 0 {
+        session.authenticated_seen = true;
+    }
     if c.vc > 1 || c.vcr > 1 || c.ano > 1 {
         session.screen = Screen::Choices;
-        session.authenticated_seen = true;
         return ResumeStep::Stop(Status::AmbiguousControl);
     }
     if c.vc == 1 && c.vcr == 1 && c.ano == 1 {
         session.screen = Screen::Choices;
-        session.authenticated_seen = true;
         return ResumeStep::Stop(Status::ChoiceRequired);
     }
     if c.vc == 1 || c.vcr == 1 || c.ano == 1 {
@@ -734,33 +916,38 @@ fn classify_portal_for_resume<D>(
     }
     if c.baixar > 1 {
         session.screen = Screen::Cnis;
-        session.authenticated_seen = true;
         return ResumeStep::Stop(Status::AmbiguousControl);
     }
     if c.baixar == 1 {
         session.screen = Screen::Cnis;
-        session.authenticated_seen = true;
+        if latch.baixar {
+            return ResumeStep::Stop(Status::UnrecognizedScreen);
+        }
+        latch.baixar = true;
         return ResumeStep::Run(Script::Click(Target::Baixar));
     }
     if c.shortcut > 1 {
         session.screen = Screen::Home;
-        session.authenticated_seen = true;
         return ResumeStep::Stop(Status::AmbiguousControl);
     }
     if c.shortcut == 1 {
         session.screen = Screen::Home;
-        session.authenticated_seen = true;
+        if latch.shortcut {
+            return ResumeStep::Stop(Status::UnrecognizedScreen);
+        }
+        latch.shortcut = true;
         return ResumeStep::Run(Script::Click(Target::Shortcut));
     }
     if c.search > 1 {
         session.screen = Screen::Home;
-        session.authenticated_seen = true;
         return ResumeStep::Stop(Status::AmbiguousControl);
     }
-    if c.search == 1 && !*searched_this_call {
+    if c.search == 1 {
         session.screen = Screen::Home;
-        session.authenticated_seen = true;
-        *searched_this_call = true;
+        if latch.search {
+            return ResumeStep::Stop(Status::UnrecognizedScreen);
+        }
+        latch.search = true;
         return ResumeStep::Run(Script::SearchCnis);
     }
     if c.entrar >= 1 {
@@ -783,8 +970,8 @@ fn classify_download_observation<D>(
     if let Some(res) = map_non_portal(session, obs.origin, false) {
         return Some(res);
     }
-    let mut searched = false;
-    match classify_portal_for_resume(session, obs.counts, &mut searched) {
+    let mut latch = CallLatch::default();
+    match classify_portal_for_resume(session, obs.counts, &mut latch) {
         ResumeStep::Stop(Status::ChoiceRequired) => None,
         ResumeStep::Stop(status) => Some(finish_session(session, status, false)),
         ResumeStep::Run(_) => Some(finish_session(session, Status::ChoiceNotReady, false)),
@@ -887,6 +1074,11 @@ impl Automation {
     /// Trata uma chamada do `cnis_automation`.
     pub async fn handle(&self, p: AutomationParams) -> AutomationResult {
         self.engine.handle(p).await
+    }
+
+    /// Resposta para uma chamada que o cliente cancelou. Não toca no navegador nem encerra a sessão.
+    pub fn cancelled(&self) -> AutomationResult {
+        self.engine.cancelled()
     }
 
     /// Fecha a aba e descarta o driver, com prazo de até 3 s.

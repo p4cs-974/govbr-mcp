@@ -91,10 +91,17 @@ impl FakeRunStep {
     }
 }
 
+/// Faz o próximo `open` avisar que começou e esperar até o teste liberar (ou derrubar a chamada).
+struct FakeOpenBlock {
+    started_tx: oneshot::Sender<()>,
+    gate_rx: oneshot::Receiver<()>,
+}
+
 #[derive(Default)]
 struct FakeState {
     launch_results: VecDeque<Result<(), DriveError>>,
     open_results: VecDeque<Result<(), DriveError>>,
+    open_blocks: VecDeque<FakeOpenBlock>,
     run_steps: VecDeque<FakeRunStep>,
     confirm_steps: VecDeque<FakeConfirmStep>,
     close_gate: Option<oneshot::Receiver<()>>,
@@ -122,10 +129,21 @@ impl Driver for FakeDriver {
         entry_url: &str,
         allowed: &[String],
     ) -> impl Future<Output = Result<(), DriveError>> + Send {
-        let mut st = self.state.lock().unwrap();
-        st.opens.push((entry_url.to_string(), allowed.to_vec()));
-        let res = st.open_results.pop_front().unwrap_or(Ok(()));
-        async move { res }
+        let (res, block) = {
+            let mut st = self.state.lock().unwrap();
+            st.opens.push((entry_url.to_string(), allowed.to_vec()));
+            (
+                st.open_results.pop_front().unwrap_or(Ok(())),
+                st.open_blocks.pop_front(),
+            )
+        };
+        async move {
+            if let Some(block) = block {
+                let _ = block.started_tx.send(());
+                let _ = block.gate_rx.await;
+            }
+            res
+        }
     }
 
     fn run(
@@ -284,6 +302,10 @@ fn click_wrong_origin() -> FakeRunStep {
     FakeRunStep::ok(json!({ "k": "origin" }))
 }
 
+fn click_untrusted_target() -> FakeRunStep {
+    FakeRunStep::ok(json!({ "k": "untrusted_target" }))
+}
+
 #[test]
 fn message_is_non_empty_for_every_status_and_uses_janela() {
     let every = [
@@ -308,6 +330,7 @@ fn message_is_non_empty_for_every_status_and_uses_janela() {
         Status::TimedOut,
         Status::Failed,
         Status::Stopped,
+        Status::Cancelled,
     ];
     for status in every {
         let msg = message(status);
@@ -614,23 +637,32 @@ async fn partial_choice_set_and_empty_portal_return_unrecognized_screen() {
 }
 
 #[tokio::test]
-async fn step_limit_six_iterations_and_single_search_per_call() {
-    // 6 iterations of baixar=1 -> Click(Baixar) stops with UnrecognizedScreen.
+async fn repeated_baixar_clicks_once_then_unrecognized_screen() {
+    // The portal keeps showing baixar=1 after the click: the second observation must not click again.
     let (engine, state) = make_engine();
     {
         let mut st = state.lock().unwrap();
-        for _ in 0..6 {
-            st.run_steps.push_back(obs_portal(0, 0, 0, 1, 0, 0, 0));
-            st.run_steps.push_back(click_ok(None));
-        }
+        st.run_steps.push_back(obs_portal(0, 0, 0, 1, 0, 0, 0));
+        st.run_steps.push_back(click_ok(None));
+        st.run_steps.push_back(obs_portal(0, 0, 0, 1, 0, 0, 0));
+        st.run_steps.push_back(click_ok(None));
     }
     let res = engine.handle(params(Action::Start)).await;
     assert_eq!(res.status, Status::UnrecognizedScreen);
     assert_eq!(res.screen, Screen::Cnis);
     assert!(res.acted);
-    assert_eq!(state.lock().unwrap().runs.len(), 12);
+    assert_eq!(
+        state.lock().unwrap().runs,
+        vec![
+            RecordedScript::Observe,
+            RecordedScript::ClickBaixar,
+            RecordedScript::Observe,
+        ]
+    );
+}
 
-    // SearchCnis runs at most once per call even if search=1 persists.
+#[tokio::test]
+async fn search_runs_at_most_once_per_call_even_if_search_persists() {
     let (engine, state) = make_engine();
     {
         let mut st = state.lock().unwrap();
@@ -640,7 +672,7 @@ async fn step_limit_six_iterations_and_single_search_per_call() {
     }
     let res = engine.handle(params(Action::Start)).await;
     assert_eq!(res.status, Status::UnrecognizedScreen);
-    assert_eq!(res.screen, Screen::Unknown);
+    assert_eq!(res.screen, Screen::Home);
     assert_eq!(
         state.lock().unwrap().runs,
         vec![
@@ -648,6 +680,34 @@ async fn step_limit_six_iterations_and_single_search_per_call() {
             RecordedScript::SearchCnis,
             RecordedScript::Observe,
         ]
+    );
+}
+
+#[tokio::test]
+async fn each_target_is_acted_once_per_call_and_steps_are_bounded() {
+    // shortcut -> search -> baixar, then the portal still shows shortcut=1: no fourth click.
+    let (engine, state) = make_engine();
+    {
+        let mut st = state.lock().unwrap();
+        st.run_steps.push_back(obs_portal(0, 1, 0, 0, 0, 0, 0));
+        st.run_steps.push_back(click_ok(None));
+        st.run_steps.push_back(obs_portal(0, 0, 1, 0, 0, 0, 0));
+        st.run_steps.push_back(click_ok(None));
+        st.run_steps.push_back(obs_portal(0, 0, 0, 1, 0, 0, 0));
+        st.run_steps.push_back(click_ok(None));
+        st.run_steps.push_back(obs_portal(0, 1, 0, 0, 0, 0, 0));
+    }
+    let res = engine.handle(params(Action::Start)).await;
+    assert_eq!(res.status, Status::UnrecognizedScreen);
+    assert_eq!(res.screen, Screen::Home);
+    assert!(res.acted);
+    let runs = state.lock().unwrap().runs.clone();
+    assert_eq!(runs.len(), 7);
+    assert_eq!(
+        runs.iter()
+            .filter(|r| **r == RecordedScript::ClickShortcut)
+            .count(),
+        1
     );
 }
 
@@ -1115,15 +1175,19 @@ async fn busy_returned_when_another_call_is_in_flight() {
 
     started_rx.await.unwrap();
 
-    let busy_status = engine.handle(params(Action::Status)).await;
-    assert_eq!(busy_status.status, Status::Busy);
-    assert_eq!(busy_status.screen, Screen::None);
-    assert_eq!(busy_status.download, DownloadState::None);
-    assert!(!busy_status.acted);
+    let snap_status = engine.handle(params(Action::Status)).await;
+    assert_eq!(snap_status.status, Status::NotStarted);
+    assert_eq!(snap_status.screen, Screen::None);
+    assert_eq!(snap_status.download, DownloadState::None);
+    assert!(!snap_status.acted);
 
     let busy_resume = engine.handle(params(Action::Resume)).await;
     assert_eq!(busy_resume.status, Status::Busy);
     assert!(!busy_resume.acted);
+
+    let busy_stop = engine.handle(params(Action::Stop)).await;
+    assert_eq!(busy_stop.status, Status::Busy);
+    assert!(!busy_stop.acted);
 
     let _ = gate_tx.send(());
     let bg_res = bg_fut.await.unwrap();
@@ -1736,12 +1800,18 @@ async fn busy_while_the_consent_dialog_is_open() {
     });
     started_rx.await.unwrap();
 
+    let status = engine.handle(params(Action::Status)).await;
+    assert_eq!(status.status, Status::ChoiceRequired);
+    assert_eq!(status.screen, Screen::Choices);
+    assert_eq!(status.download, DownloadState::None);
+    assert!(!status.acted);
+
     assert_eq!(
-        engine.handle(params(Action::Status)).await.status,
+        engine.handle(params(Action::Stop)).await.status,
         Status::Busy
     );
     assert_eq!(
-        engine.handle(params(Action::Stop)).await.status,
+        engine.handle(params(Action::Resume)).await.status,
         Status::Busy
     );
     assert_eq!(
@@ -1756,6 +1826,11 @@ async fn busy_while_the_consent_dialog_is_open() {
     let res = bg.await.unwrap();
     assert_eq!(res.status, Status::SalaryConsentDeclined);
     assert!(!res.acted);
+
+    let after = engine.handle(params(Action::Status)).await;
+    assert_eq!(after.status, Status::SalaryConsentDeclined);
+    assert_eq!(after.screen, Screen::Choices);
+    assert_eq!(after.download, DownloadState::None);
 }
 
 #[tokio::test]
@@ -1888,4 +1963,1006 @@ fn unverified_requested_and_stopped_messages_never_tell_the_agent_to_retry() {
         assert!(!msg.contains("tente de novo"), "{status:?}: {msg}");
         assert!(!msg.contains("tentar novamente"), "{status:?}: {msg}");
     }
+}
+
+#[tokio::test]
+async fn landing_with_shortcut_and_sign_in_link_is_sign_in_required_on_first_login() {
+    // Public landing: shortcut=1 and "Entrar com gov.br" both visible. Clicking the shortcut proves
+    // nothing about login, so the first sign-in page must answer sign_in_required, not session_expired.
+    let (engine, state) = make_engine();
+    {
+        let mut st = state.lock().unwrap();
+        st.run_steps.push_back(obs_portal(1, 1, 0, 0, 0, 0, 0));
+        st.run_steps.push_back(click_ok(None));
+        st.run_steps.push_back(obs_sign_in());
+        st.run_steps.push_back(obs_sign_in());
+        st.run_steps.push_back(obs_choices());
+        st.run_steps.push_back(obs_sign_in());
+    }
+
+    let first = engine.handle(params(Action::Start)).await;
+    assert_eq!(first.status, Status::SignInRequired);
+    assert_eq!(first.screen, Screen::SignIn);
+    assert!(first.acted);
+
+    // Still on the sign-in page: still a first login, not an expiry.
+    let again = engine.handle(params(Action::Resume)).await;
+    assert_eq!(again.status, Status::SignInRequired);
+    assert!(!again.acted);
+
+    // After real portal content (entrar == 0), a sign-in page means the session expired.
+    let logged = engine.handle(params(Action::Resume)).await;
+    assert_eq!(logged.status, Status::ChoiceRequired);
+    let expired = engine.handle(params(Action::Resume)).await;
+    assert_eq!(expired.status, Status::SessionExpired);
+    assert_eq!(expired.screen, Screen::SignIn);
+}
+
+#[tokio::test]
+async fn click_timeout_reports_acted_and_observe_timeout_before_any_click_does_not() {
+    // A timed-out click may have been dispatched: acted=true.
+    let (engine, state) = make_engine();
+    {
+        let mut st = state.lock().unwrap();
+        st.run_steps.push_back(obs_sign_in());
+        st.run_steps.push_back(obs_portal(0, 1, 0, 0, 0, 0, 0));
+        st.run_steps
+            .push_back(FakeRunStep::err(DriveError::Timeout));
+    }
+    assert_eq!(
+        engine.handle(params(Action::Start)).await.status,
+        Status::SignInRequired
+    );
+    let click_to = engine.handle(params(Action::Resume)).await;
+    assert_eq!(click_to.status, Status::TimedOut);
+    assert_eq!(click_to.screen, Screen::Home);
+    assert!(click_to.acted);
+    assert_eq!(
+        state.lock().unwrap().runs.last(),
+        Some(&RecordedScript::ClickShortcut)
+    );
+
+    // Start whose first observation times out reports acted=true because open() already ran;
+    // a subsequent Resume whose first observation times out has clicked nothing (acted=false).
+    let (engine, state) = make_engine();
+    {
+        let mut st = state.lock().unwrap();
+        st.run_steps
+            .push_back(FakeRunStep::err(DriveError::Timeout));
+        st.run_steps
+            .push_back(FakeRunStep::err(DriveError::Timeout));
+        st.run_steps.push_back(obs_sign_in());
+    }
+    let obs_to = engine.handle(params(Action::Start)).await;
+    assert_eq!(obs_to.status, Status::TimedOut);
+    assert!(obs_to.acted, "start already opened the tab");
+
+    let resume_obs_to = engine.handle(params(Action::Resume)).await;
+    assert_eq!(resume_obs_to.status, Status::TimedOut);
+    assert!(!resume_obs_to.acted);
+
+    let resumed = engine.handle(params(Action::Resume)).await;
+    assert_eq!(resumed.status, Status::SignInRequired);
+    assert!(!resumed.acted);
+}
+
+#[tokio::test]
+async fn download_click_timeout_reports_acted_true_and_keeps_the_latch() {
+    let (engine, state) = make_engine();
+    {
+        let mut st = state.lock().unwrap();
+        st.run_steps.push_back(obs_choices());
+        st.run_steps.push_back(obs_choices());
+        st.run_steps
+            .push_back(FakeRunStep::err(DriveError::Timeout));
+        st.run_steps.push_back(obs_choices());
+    }
+    assert_eq!(
+        engine.handle(params(Action::Start)).await.status,
+        Status::ChoiceRequired
+    );
+    let dl = engine
+        .handle(download_params(Choice::VinculosContribuicoes, false))
+        .await;
+    assert_eq!(dl.status, Status::TimedOut);
+    assert!(dl.acted);
+    assert_eq!(dl.download, DownloadState::RequestedUnverified);
+
+    // Even after Stop -> Start, the process latch blocks a repeat click.
+    assert_eq!(
+        engine.handle(params(Action::Stop)).await.status,
+        Status::Stopped
+    );
+    assert_eq!(
+        engine.handle(params(Action::Start)).await.status,
+        Status::ChoiceRequired
+    );
+    let repeat = engine
+        .handle(download_params(Choice::VinculosContribuicoes, false))
+        .await;
+    assert_eq!(repeat.status, Status::DownloadAlreadyRequested);
+    assert_eq!(repeat.download, DownloadState::RequestedUnverified);
+    assert!(!repeat.acted);
+    assert_eq!(
+        click_choice_count(&state.lock().unwrap().runs, Choice::VinculosContribuicoes),
+        1
+    );
+}
+
+#[tokio::test]
+async fn cancelled_result_is_cancelled_and_leaves_session_and_snapshot_alone() {
+    let (engine, state) = make_engine();
+    state.lock().unwrap().run_steps.push_back(obs_choices());
+    assert_eq!(
+        engine.handle(params(Action::Start)).await.status,
+        Status::ChoiceRequired
+    );
+
+    let cancelled = engine.cancelled();
+    assert_eq!(cancelled.status, Status::Cancelled);
+    assert_eq!(cancelled.screen, Screen::Choices);
+    assert_eq!(cancelled.download, DownloadState::None);
+    assert!(!cancelled.acted);
+    assert_eq!(cancelled.message, message(Status::Cancelled));
+
+    // Nothing was closed and the stored status is unchanged.
+    let status = engine.handle(params(Action::Status)).await;
+    assert_eq!(status.status, Status::ChoiceRequired);
+    let st = state.lock().unwrap();
+    assert_eq!(st.closes, 0);
+    assert_eq!(st.drops, 0);
+}
+
+#[test]
+fn cancelled_and_stopped_wire_names_and_messages() {
+    assert_eq!(
+        serde_json::to_value(Status::Cancelled).unwrap(),
+        json!("cancelled")
+    );
+    assert!(message(Status::Stopped).contains("pediu ao navegador para fechar a janela"));
+    assert!(!message(Status::Stopped).contains("foi fechada"));
+    assert!(message(Status::Stopped).contains("Não abra uma nova sessão"));
+}
+
+#[tokio::test]
+async fn cancelled_start_does_not_report_failed_status() {
+    let (engine, state) = make_engine();
+    let (started_tx, started_rx) = oneshot::channel();
+    let (_gate_tx, gate_rx) = oneshot::channel();
+    state.lock().unwrap().run_steps.push_back(FakeRunStep {
+        result: Ok(RunOutput {
+            value: json!({ "o": "sign_in" }),
+            drift_blocked: false,
+        }),
+        started_tx: Some(started_tx),
+        gate_rx: Some(gate_rx),
+    });
+
+    {
+        let start_fut = engine.handle(params(Action::Start));
+        tokio::pin!(start_fut);
+        tokio::select! {
+            _ = &mut start_fut => panic!("start finished before gate"),
+            _ = started_rx => {}
+        }
+        // Dropping start_fut simulates a client cancel before the first observation returns.
+    }
+
+    let status = engine.handle(params(Action::Status)).await;
+    assert_eq!(status.status, Status::NotStarted);
+    assert_ne!(status.status, Status::Failed);
+}
+
+#[tokio::test]
+async fn cancelled_start_before_open_completes_is_reopened_by_next_start() {
+    let (engine, state) = make_engine();
+    let (started_tx, started_rx) = oneshot::channel();
+    // Kept alive so the blocked open waits instead of failing; the cancel drops it with the call.
+    let (_gate_tx, gate_rx) = oneshot::channel::<()>();
+    {
+        let mut st = state.lock().unwrap();
+        st.open_blocks.push_back(FakeOpenBlock {
+            started_tx,
+            gate_rx,
+        });
+        st.run_steps.push_back(obs_choices());
+    }
+
+    {
+        let start_fut = engine.handle(params(Action::Start));
+        tokio::pin!(start_fut);
+        tokio::select! {
+            _ = &mut start_fut => panic!("start finished before open was gated"),
+            _ = started_rx => {}
+        }
+        // Dropping start_fut cancels the call after the session is stored and before open resolves.
+    }
+    assert_eq!(state.lock().unwrap().opens.len(), 1);
+
+    let next = engine.handle(params(Action::Start)).await;
+    assert_ne!(next.status, Status::TabLost);
+    assert_eq!(next.status, Status::ChoiceRequired);
+    assert!(next.acted, "the reopen is an action of this call");
+
+    let st = state.lock().unwrap();
+    assert_eq!(st.opens.len(), 2, "the next start must open the tab again");
+    assert_eq!(st.launches, 1, "the same driver is reused, not relaunched");
+    assert_eq!(
+        st.closes, 0,
+        "the unopened session must not be closed by the retry"
+    );
+    assert_eq!(st.runs, vec![RecordedScript::Observe]);
+}
+
+#[tokio::test]
+async fn cancelled_start_before_open_completes_is_reopened_by_next_resume() {
+    let (engine, state) = make_engine();
+    let (started_tx, started_rx) = oneshot::channel();
+    let (_gate_tx, gate_rx) = oneshot::channel::<()>();
+    {
+        let mut st = state.lock().unwrap();
+        st.open_blocks.push_back(FakeOpenBlock {
+            started_tx,
+            gate_rx,
+        });
+        st.run_steps.push_back(obs_choices());
+    }
+
+    {
+        let start_fut = engine.handle(params(Action::Start));
+        tokio::pin!(start_fut);
+        tokio::select! {
+            _ = &mut start_fut => panic!("start finished before open was gated"),
+            _ = started_rx => {}
+        }
+    }
+    assert_eq!(state.lock().unwrap().opens.len(), 1);
+
+    // Download before the tab is opened must return ChoiceNotReady without touching driver or Zenity.
+    let early_dl = engine
+        .handle(download_params(
+            Choice::VinculosContribuicoesRemuneracoes,
+            true,
+        ))
+        .await;
+    assert_eq!(early_dl.status, Status::ChoiceNotReady);
+    assert_eq!(early_dl.screen, Screen::None);
+    assert_eq!(early_dl.download, DownloadState::None);
+    assert!(!early_dl.acted);
+    assert!(state.lock().unwrap().runs.is_empty());
+
+    // Resume on an unopened session must reopen on the same driver.
+    let next = engine.handle(params(Action::Resume)).await;
+    assert_eq!(next.status, Status::ChoiceRequired);
+    assert_eq!(next.screen, Screen::Choices);
+    assert!(next.acted, "the reopen is an action of this call");
+
+    let st = state.lock().unwrap();
+    assert_eq!(st.opens.len(), 2, "resume must reopen the unopened tab");
+    assert_eq!(st.launches, 1, "the same driver is reused, not relaunched");
+    assert_eq!(
+        st.closes, 0,
+        "the unopened session must not be closed by the retry"
+    );
+    assert_eq!(st.runs, vec![RecordedScript::Observe]);
+}
+
+#[tokio::test]
+async fn untrusted_target_click_in_resume_is_refused_and_acts_nothing() {
+    let (engine, state) = make_engine();
+    {
+        let mut st = state.lock().unwrap();
+        st.run_steps.push_back(obs_sign_in());
+        st.run_steps.push_back(obs_portal(0, 1, 0, 0, 0, 0, 0));
+        st.run_steps.push_back(click_untrusted_target());
+    }
+
+    // Start acts (opens the tab) and stops on the sign-in page.
+    assert_eq!(
+        engine.handle(params(Action::Start)).await.status,
+        Status::SignInRequired
+    );
+
+    let r = engine.handle(params(Action::Resume)).await;
+    assert_eq!(
+        r,
+        AutomationResult {
+            status: Status::UntrustedOrigin,
+            screen: Screen::Untrusted,
+            download: DownloadState::None,
+            acted: false,
+            message: message(Status::UntrustedOrigin),
+        }
+    );
+    let st = state.lock().unwrap();
+    assert_eq!(
+        st.runs,
+        vec![
+            RecordedScript::Observe,
+            RecordedScript::Observe,
+            RecordedScript::ClickShortcut,
+        ]
+    );
+}
+
+#[tokio::test]
+async fn untrusted_choice_target_is_refused_and_the_download_stays_requestable() {
+    let (engine, state) = make_engine();
+    {
+        let mut st = state.lock().unwrap();
+        st.run_steps.push_back(obs_choices());
+        st.run_steps.push_back(obs_choices());
+        st.run_steps.push_back(click_untrusted_target());
+        st.run_steps.push_back(obs_choices());
+        st.run_steps.push_back(click_ok(Some(true)));
+    }
+
+    assert_eq!(
+        engine.handle(params(Action::Start)).await.status,
+        Status::ChoiceRequired
+    );
+
+    let refused = engine
+        .handle(download_params(Choice::VinculosContribuicoes, false))
+        .await;
+    assert_eq!(
+        refused,
+        AutomationResult {
+            status: Status::UntrustedOrigin,
+            screen: Screen::Untrusted,
+            download: DownloadState::None,
+            acted: false,
+            message: message(Status::UntrustedOrigin),
+        }
+    );
+    assert_eq!(
+        engine.handle(params(Action::Status)).await.download,
+        DownloadState::None,
+        "a refused click must not leave the choice latched"
+    );
+
+    // The latch was restored, so the same choice can be requested again and it clicks once.
+    let retry = engine
+        .handle(download_params(Choice::VinculosContribuicoes, false))
+        .await;
+    assert_eq!(retry.status, Status::DownloadObserved);
+    assert_eq!(retry.download, DownloadState::Observed);
+    assert!(retry.acted);
+    assert_eq!(
+        state.lock().unwrap().runs.last(),
+        Some(&RecordedScript::ClickChoice(Choice::VinculosContribuicoes))
+    );
+}
+
+#[tokio::test]
+async fn download_latch_survives_stop_and_start_and_resume() {
+    let (engine, state) = make_engine();
+    {
+        let mut st = state.lock().unwrap();
+        st.run_steps.push_back(obs_choices()); // start
+        st.run_steps.push_back(obs_choices()); // download observe
+        st.run_steps.push_back(click_ok(Some(false)));
+        st.run_steps.push_back(obs_choices()); // start after stop
+        st.run_steps.push_back(obs_choices()); // resume
+    }
+    assert_eq!(
+        engine.handle(params(Action::Start)).await.status,
+        Status::ChoiceRequired
+    );
+    let first = engine
+        .handle(download_params(Choice::VinculosContribuicoes, false))
+        .await;
+    assert_eq!(first.status, Status::DownloadRequestedUnverified);
+
+    assert_eq!(
+        engine.handle(params(Action::Stop)).await.status,
+        Status::Stopped
+    );
+    assert_eq!(
+        engine.handle(params(Action::Start)).await.status,
+        Status::ChoiceRequired
+    );
+    assert_eq!(
+        engine.handle(params(Action::Resume)).await.status,
+        Status::ChoiceRequired
+    );
+
+    let again = engine
+        .handle(download_params(Choice::VinculosContribuicoes, false))
+        .await;
+    assert_eq!(again.status, Status::DownloadAlreadyRequested);
+    assert_eq!(again.download, DownloadState::RequestedUnverified);
+    assert!(!again.acted);
+
+    let st = state.lock().unwrap();
+    let clicks = st
+        .runs
+        .iter()
+        .filter(|r| matches!(r, RecordedScript::ClickChoice(_)))
+        .count();
+    assert_eq!(clicks, 1);
+    assert_eq!(st.opens.len(), 2);
+}
+
+#[tokio::test]
+async fn different_choice_is_allowed_once_in_a_new_session() {
+    let (engine, state) = make_engine();
+    {
+        let mut st = state.lock().unwrap();
+        st.run_steps.push_back(obs_choices());
+        st.run_steps.push_back(obs_choices());
+        st.run_steps.push_back(click_ok(Some(false)));
+        st.run_steps.push_back(obs_choices());
+        st.run_steps.push_back(obs_choices());
+        st.run_steps.push_back(click_ok(Some(true)));
+    }
+    assert_eq!(
+        engine.handle(params(Action::Start)).await.status,
+        Status::ChoiceRequired
+    );
+    assert_eq!(
+        engine
+            .handle(download_params(Choice::VinculosContribuicoes, false))
+            .await
+            .status,
+        Status::DownloadRequestedUnverified
+    );
+
+    assert_eq!(
+        engine.handle(params(Action::Stop)).await.status,
+        Status::Stopped
+    );
+    assert_eq!(
+        engine.handle(params(Action::Start)).await.status,
+        Status::ChoiceRequired
+    );
+
+    // A different choice in the new session is a new request.
+    let other = engine
+        .handle(download_params(Choice::ContribuicoesAnoCivil, false))
+        .await;
+    assert_eq!(other.status, Status::DownloadObserved);
+    assert_eq!(other.download, DownloadState::Observed);
+    assert!(other.acted);
+
+    // Then the session is sticky: no third click in it.
+    let sticky = engine
+        .handle(download_params(Choice::ContribuicoesAnoCivil, false))
+        .await;
+    assert_eq!(sticky.status, Status::DownloadAlreadyRequested);
+    assert!(!sticky.acted);
+
+    let st = state.lock().unwrap();
+    let clicks: Vec<_> = st
+        .runs
+        .iter()
+        .filter_map(|r| match r {
+            RecordedScript::ClickChoice(c) => Some(*c),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        clicks,
+        vec![Choice::VinculosContribuicoes, Choice::ContribuicoesAnoCivil]
+    );
+}
+
+#[tokio::test]
+async fn tab_lost_during_click_keeps_the_latch_for_the_same_choice() {
+    let (engine, state) = make_engine();
+    {
+        let mut st = state.lock().unwrap();
+        st.run_steps.push_back(obs_choices()); // start
+        st.run_steps.push_back(obs_choices()); // first download: observe
+        st.confirm_steps.push_back(approve_next());
+        st.run_steps.push_back(obs_choices()); // first download: re-observe after Sim
+        st.run_steps
+            .push_back(FakeRunStep::err(DriveError::TabLost));
+        st.run_steps.push_back(obs_choices()); // start after TabLost
+    }
+    assert_eq!(
+        engine.handle(params(Action::Start)).await.status,
+        Status::ChoiceRequired
+    );
+    let lost = engine
+        .handle(download_params(
+            Choice::VinculosContribuicoesRemuneracoes,
+            true,
+        ))
+        .await;
+    assert_eq!(lost.status, Status::TabLost);
+    assert!(lost.acted);
+    assert_eq!(
+        engine.handle(params(Action::Status)).await.status,
+        Status::NotStarted
+    );
+
+    assert_eq!(
+        engine.handle(params(Action::Start)).await.status,
+        Status::ChoiceRequired
+    );
+    let retry = engine
+        .handle(download_params(
+            Choice::VinculosContribuicoesRemuneracoes,
+            true,
+        ))
+        .await;
+    assert_eq!(retry.status, Status::DownloadAlreadyRequested);
+    assert_eq!(retry.download, DownloadState::RequestedUnverified);
+    assert!(!retry.acted);
+
+    let st = state.lock().unwrap();
+    let clicks = st
+        .runs
+        .iter()
+        .filter(|r| matches!(r, RecordedScript::ClickChoice(_)))
+        .count();
+    assert_eq!(clicks, 1);
+    let confirms = st
+        .runs
+        .iter()
+        .filter(|r| **r == RecordedScript::Confirm)
+        .count();
+    assert_eq!(
+        confirms, 1,
+        "latch must reject before spawning Zenity again"
+    );
+}
+
+#[tokio::test]
+async fn status_answers_from_snapshot_while_another_call_holds_the_lock() {
+    let (engine, state) = make_engine();
+    let (started_tx, started_rx) = oneshot::channel();
+    let (gate_tx, gate_rx) = oneshot::channel();
+    {
+        let mut st = state.lock().unwrap();
+        st.run_steps.push_back(obs_choices()); // start
+        st.run_steps.push_back(FakeRunStep {
+            result: Ok(RunOutput {
+                value: json!({
+                    "o": "portal",
+                    "c": { "entrar": 0, "shortcut": 0, "search": 0, "baixar": 0, "vc": 1, "vcr": 1, "ano": 1 }
+                }),
+                drift_blocked: false,
+            }),
+            started_tx: Some(started_tx),
+            gate_rx: Some(gate_rx),
+        });
+    }
+    assert_eq!(
+        engine.handle(params(Action::Start)).await.status,
+        Status::ChoiceRequired
+    );
+
+    // A resume now blocks inside its observation, holding the session lock.
+    let engine_bg = engine.clone();
+    let bg_fut = tokio::spawn(async move { engine_bg.handle(params(Action::Resume)).await });
+    started_rx.await.unwrap();
+
+    let status = engine.handle(params(Action::Status)).await;
+    assert_eq!(status.status, Status::ChoiceRequired);
+    assert_eq!(status.screen, Screen::Choices);
+    assert_eq!(status.download, DownloadState::None);
+    assert!(!status.acted);
+
+    // Actions still refuse to run concurrently.
+    let busy_resume = engine.handle(params(Action::Resume)).await;
+    assert_eq!(busy_resume.status, Status::Busy);
+    assert!(!busy_resume.acted);
+    let busy_download = engine
+        .handle(download_params(Choice::VinculosContribuicoes, false))
+        .await;
+    assert_eq!(busy_download.status, Status::Busy);
+    assert!(!busy_download.acted);
+
+    let _ = gate_tx.send(());
+    let bg_res = bg_fut.await.unwrap();
+    assert_eq!(bg_res.status, Status::ChoiceRequired);
+    assert!(!bg_res.acted);
+    assert_eq!(state.lock().unwrap().runs.len(), 2);
+}
+
+#[tokio::test]
+async fn consent_declined_and_unavailable_never_set_process_download_latch() {
+    for (answer, expected) in [
+        (SalaryConsent::Declined, Status::SalaryConsentDeclined),
+        (SalaryConsent::Unavailable, Status::SalaryConsentUnavailable),
+    ] {
+        let (engine, state) = make_engine();
+        {
+            let mut st = state.lock().unwrap();
+            st.run_steps.push_back(obs_choices()); // session 1 start
+            st.run_steps.push_back(obs_choices()); // session 1 download observe
+            st.confirm_steps.push_back(answer_next(answer));
+            st.run_steps.push_back(obs_choices()); // session 2 start
+            st.run_steps.push_back(obs_choices()); // session 2 download observe
+            st.confirm_steps.push_back(approve_next());
+            st.run_steps.push_back(obs_choices()); // session 2 post-consent observe
+            st.run_steps.push_back(click_ok(Some(true)));
+        }
+
+        assert_eq!(
+            engine.handle(params(Action::Start)).await.status,
+            Status::ChoiceRequired,
+            "{answer:?}"
+        );
+        let denied = engine
+            .handle(download_params(
+                Choice::VinculosContribuicoesRemuneracoes,
+                true,
+            ))
+            .await;
+        assert_eq!(denied.status, expected, "{answer:?}");
+        assert_eq!(denied.download, DownloadState::None, "{answer:?}");
+        assert!(!denied.acted, "{answer:?}");
+
+        assert_eq!(
+            engine.handle(params(Action::Stop)).await.status,
+            Status::Stopped,
+            "{answer:?}"
+        );
+        assert_eq!(
+            engine.handle(params(Action::Start)).await.status,
+            Status::ChoiceRequired,
+            "{answer:?}"
+        );
+
+        let approved = engine
+            .handle(download_params(
+                Choice::VinculosContribuicoesRemuneracoes,
+                true,
+            ))
+            .await;
+        assert_eq!(approved.status, Status::DownloadObserved, "{answer:?}");
+        assert_eq!(approved.download, DownloadState::Observed, "{answer:?}");
+        assert!(approved.acted, "{answer:?}");
+
+        let st = state.lock().unwrap();
+        assert_eq!(
+            st.runs
+                .iter()
+                .filter(|r| **r == RecordedScript::Confirm)
+                .count(),
+            2,
+            "{answer:?}"
+        );
+        assert_eq!(
+            click_choice_count(&st.runs, Choice::VinculosContribuicoesRemuneracoes),
+            1,
+            "{answer:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn latched_salary_choice_across_stop_start_skips_observe_and_zenity() {
+    let (engine, state) = make_engine();
+    {
+        let mut st = state.lock().unwrap();
+        st.run_steps.push_back(obs_choices()); // session 1 start
+        st.run_steps.push_back(obs_choices()); // session 1 download observe
+        st.confirm_steps.push_back(approve_next());
+        st.run_steps.push_back(obs_choices()); // session 1 post-consent observe
+        st.run_steps.push_back(click_ok(Some(false)));
+        st.run_steps.push_back(obs_choices()); // session 2 start
+    }
+
+    assert_eq!(
+        engine.handle(params(Action::Start)).await.status,
+        Status::ChoiceRequired
+    );
+    let first = engine
+        .handle(download_params(
+            Choice::VinculosContribuicoesRemuneracoes,
+            true,
+        ))
+        .await;
+    assert_eq!(first.status, Status::DownloadRequestedUnverified);
+    assert!(first.acted);
+
+    assert_eq!(
+        engine.handle(params(Action::Stop)).await.status,
+        Status::Stopped
+    );
+    assert_eq!(
+        engine.handle(params(Action::Start)).await.status,
+        Status::ChoiceRequired
+    );
+
+    let runs_before_repeat = state.lock().unwrap().runs.len();
+    let repeat = engine
+        .handle(download_params(
+            Choice::VinculosContribuicoesRemuneracoes,
+            true,
+        ))
+        .await;
+    assert_eq!(repeat.status, Status::DownloadAlreadyRequested);
+    assert_eq!(repeat.download, DownloadState::RequestedUnverified);
+    assert!(!repeat.acted);
+
+    let st = state.lock().unwrap();
+    assert_eq!(
+        st.runs.len(),
+        runs_before_repeat,
+        "latch hit must skip Observe, Zenity, and ClickChoice"
+    );
+    assert_eq!(
+        st.runs
+            .iter()
+            .filter(|r| **r == RecordedScript::Confirm)
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn cross_session_latch_hit_on_choice_a_does_not_block_choice_b() {
+    let (engine, state) = make_engine();
+    {
+        let mut st = state.lock().unwrap();
+        st.run_steps.push_back(obs_choices()); // session 1 start
+        st.run_steps.push_back(obs_choices()); // session 1 download(A) observe
+        st.run_steps.push_back(click_ok(Some(false)));
+        st.run_steps.push_back(obs_choices()); // session 2 start
+        st.run_steps.push_back(obs_choices()); // session 2 download(B) observe
+        st.run_steps.push_back(click_ok(Some(true)));
+    }
+
+    assert_eq!(
+        engine.handle(params(Action::Start)).await.status,
+        Status::ChoiceRequired
+    );
+    assert_eq!(
+        engine
+            .handle(download_params(Choice::VinculosContribuicoes, false))
+            .await
+            .status,
+        Status::DownloadRequestedUnverified
+    );
+    assert_eq!(
+        engine.handle(params(Action::Stop)).await.status,
+        Status::Stopped
+    );
+    assert_eq!(
+        engine.handle(params(Action::Start)).await.status,
+        Status::ChoiceRequired
+    );
+
+    // Repeating Choice A in session 2 is refused via the process latch, without mutating session 2.
+    let refused_a = engine
+        .handle(download_params(Choice::VinculosContribuicoes, false))
+        .await;
+    assert_eq!(refused_a.status, Status::DownloadAlreadyRequested);
+    assert_eq!(refused_a.download, DownloadState::RequestedUnverified);
+    assert!(!refused_a.acted);
+
+    // Snapshot for session 2 remains truthful (ChoiceRequired, DownloadState::None).
+    let snap = engine.handle(params(Action::Status)).await;
+    assert_eq!(snap.status, Status::ChoiceRequired);
+    assert_eq!(snap.screen, Screen::Choices);
+    assert_eq!(snap.download, DownloadState::None);
+
+    // Choice B in session 2 still succeeds once.
+    let ok_b = engine
+        .handle(download_params(Choice::ContribuicoesAnoCivil, false))
+        .await;
+    assert_eq!(ok_b.status, Status::DownloadObserved);
+    assert_eq!(ok_b.download, DownloadState::Observed);
+    assert!(ok_b.acted);
+
+    let clicks: Vec<_> = state
+        .lock()
+        .unwrap()
+        .runs
+        .iter()
+        .filter_map(|r| match r {
+            RecordedScript::ClickChoice(c) => Some(*c),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        clicks,
+        vec![Choice::VinculosContribuicoes, Choice::ContribuicoesAnoCivil]
+    );
+}
+
+#[tokio::test]
+async fn lock_free_status_during_open_consent_and_after_declined() {
+    let (engine, state) = make_engine();
+    let (started_tx, started_rx) = oneshot::channel();
+    let (gate_tx, gate_rx) = oneshot::channel();
+    {
+        let mut st = state.lock().unwrap();
+        st.run_steps.push_back(obs_choices());
+        st.run_steps.push_back(obs_choices());
+        st.confirm_steps.push_back(FakeConfirmStep {
+            answer: SalaryConsent::Declined,
+            started_tx: Some(started_tx),
+            gate_rx: Some(gate_rx),
+        });
+    }
+    assert_eq!(
+        engine.handle(params(Action::Start)).await.status,
+        Status::ChoiceRequired
+    );
+
+    let engine_bg = engine.clone();
+    let bg = tokio::spawn(async move {
+        engine_bg
+            .handle(download_params(
+                Choice::VinculosContribuicoesRemuneracoes,
+                true,
+            ))
+            .await
+    });
+    started_rx.await.unwrap();
+
+    let during = engine.handle(params(Action::Status)).await;
+    assert_eq!(during.status, Status::ChoiceRequired);
+    assert_eq!(during.screen, Screen::Choices);
+    assert_eq!(during.download, DownloadState::None);
+    assert!(!during.acted);
+
+    assert_eq!(
+        engine.handle(params(Action::Stop)).await.status,
+        Status::Busy
+    );
+    assert_eq!(
+        engine.handle(params(Action::Resume)).await.status,
+        Status::Busy
+    );
+    assert_eq!(
+        engine
+            .handle(download_params(Choice::VinculosContribuicoes, false))
+            .await
+            .status,
+        Status::Busy
+    );
+
+    let _ = gate_tx.send(());
+    let bg_res = bg.await.unwrap();
+    assert_eq!(bg_res.status, Status::SalaryConsentDeclined);
+
+    let after = engine.handle(params(Action::Status)).await;
+    assert_eq!(after.status, Status::SalaryConsentDeclined);
+    assert_eq!(after.screen, Screen::Choices);
+    assert_eq!(after.download, DownloadState::None);
+}
+
+#[tokio::test]
+async fn cancellation_during_open_consent_leaves_latch_empty_and_next_download_asks_again() {
+    let (engine, state) = make_engine();
+    let (started_tx, started_rx) = oneshot::channel();
+    let (_gate_tx, gate_rx) = oneshot::channel();
+    {
+        let mut st = state.lock().unwrap();
+        st.run_steps.push_back(obs_choices()); // session 1 start
+        st.run_steps.push_back(obs_choices()); // cancelled download: observe
+        st.confirm_steps.push_back(FakeConfirmStep {
+            answer: SalaryConsent::Approved,
+            started_tx: Some(started_tx),
+            gate_rx: Some(gate_rx),
+        });
+        st.run_steps.push_back(obs_choices()); // session 2 start after stop
+        st.run_steps.push_back(obs_choices()); // session 2 download: observe
+        st.confirm_steps.push_back(approve_next());
+        st.run_steps.push_back(obs_choices()); // session 2 post-consent observe
+        st.run_steps.push_back(click_ok(Some(true)));
+    }
+    assert_eq!(
+        engine.handle(params(Action::Start)).await.status,
+        Status::ChoiceRequired
+    );
+
+    {
+        let dl_fut = engine.handle(download_params(
+            Choice::VinculosContribuicoesRemuneracoes,
+            true,
+        ));
+        tokio::pin!(dl_fut);
+        tokio::select! {
+            _ = &mut dl_fut => panic!("download finished while consent was gated"),
+            _ = started_rx => {}
+        }
+        let c = engine.cancelled();
+        assert_eq!(c.status, Status::Cancelled);
+        assert_eq!(c.screen, Screen::Choices);
+        assert_eq!(c.download, DownloadState::None);
+        assert!(!c.acted);
+    }
+
+    // Even across Stop -> Start, the process latch must be empty.
+    assert_eq!(
+        engine.handle(params(Action::Stop)).await.status,
+        Status::Stopped
+    );
+    assert_eq!(
+        engine.handle(params(Action::Start)).await.status,
+        Status::ChoiceRequired
+    );
+
+    let next = engine
+        .handle(download_params(
+            Choice::VinculosContribuicoesRemuneracoes,
+            true,
+        ))
+        .await;
+    assert_eq!(next.status, Status::DownloadObserved);
+    assert_eq!(next.download, DownloadState::Observed);
+    assert!(next.acted);
+
+    let st = state.lock().unwrap();
+    assert_eq!(
+        st.runs
+            .iter()
+            .filter(|r| **r == RecordedScript::Confirm)
+            .count(),
+        2
+    );
+    assert_eq!(
+        click_choice_count(&st.runs, Choice::VinculosContribuicoesRemuneracoes),
+        1
+    );
+}
+
+#[tokio::test]
+async fn untrusted_target_on_salary_choice_clears_latch_and_never_caches_consent() {
+    let (engine, state) = make_engine();
+    {
+        let mut st = state.lock().unwrap();
+        st.run_steps.push_back(obs_choices()); // start
+        st.run_steps.push_back(obs_choices()); // 1st download: observe
+        st.confirm_steps.push_back(approve_next());
+        st.run_steps.push_back(obs_choices()); // 1st download: post-consent observe
+        st.run_steps.push_back(click_untrusted_target());
+        st.run_steps.push_back(obs_choices()); // resume back to Choices
+        st.run_steps.push_back(obs_choices()); // 2nd download: observe
+        st.confirm_steps.push_back(approve_next());
+        st.run_steps.push_back(obs_choices()); // 2nd download: post-consent observe
+        st.run_steps.push_back(click_ok(Some(true)));
+    }
+    assert_eq!(
+        engine.handle(params(Action::Start)).await.status,
+        Status::ChoiceRequired
+    );
+
+    let refused = engine
+        .handle(download_params(
+            Choice::VinculosContribuicoesRemuneracoes,
+            true,
+        ))
+        .await;
+    assert_eq!(refused.status, Status::UntrustedOrigin);
+    assert_eq!(refused.screen, Screen::Untrusted);
+    assert_eq!(refused.download, DownloadState::None);
+    assert!(!refused.acted);
+
+    assert_eq!(
+        engine.handle(params(Action::Resume)).await.status,
+        Status::ChoiceRequired
+    );
+
+    let ok = engine
+        .handle(download_params(
+            Choice::VinculosContribuicoesRemuneracoes,
+            true,
+        ))
+        .await;
+    assert_eq!(ok.status, Status::DownloadObserved);
+    assert_eq!(ok.download, DownloadState::Observed);
+    assert!(ok.acted);
+
+    let st = state.lock().unwrap();
+    assert_eq!(
+        st.runs
+            .iter()
+            .filter(|r| **r == RecordedScript::Confirm)
+            .count(),
+        2,
+        "consent must never be cached after UntrustedTarget"
+    );
+    assert_eq!(
+        click_choice_count(&st.runs, Choice::VinculosContribuicoesRemuneracoes),
+        2
+    );
 }
