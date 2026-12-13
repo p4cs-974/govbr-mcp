@@ -102,7 +102,7 @@ Este é o caminho manual, alternativa ao instalador. Requisitos:
 
 ### Instalação manual
 
-Os links abaixo apontam para a página de releases do repositório `p4cs-974/govbr-mcp`, com a tag `v1.0.0-rc.4` marcada como pré-lançamento. Essa release ainda não foi publicada, então os links devolvem erro 404. Por enquanto, o mantenedor entrega os arquivos diretamente. Baixe-os para a mesma pasta:
+Os links abaixo apontam para a página de releases do repositório `p4cs-974/govbr-mcp`, com a tag `v1.0.0-rc.4` marcada como pré-lançamento. Essa release ainda não foi publicada, então os links devolvem erro 404. Por enquanto, o mantenedor entrega os arquivos diretamente. Se eles chegarem dentro de um `.zip` (por exemplo, um artefato de CI), extraia o `.zip` primeiro e coloque-os na mesma pasta; o bloco abaixo baixa os arquivos da release:
 
 ```sh
 curl -fLO https://github.com/p4cs-974/govbr-mcp/releases/download/v1.0.0-rc.4/govbr-mcp-1.0.0-rc.4-x86_64-unknown-linux-gnu.tar.gz

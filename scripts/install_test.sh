@@ -455,6 +455,8 @@ case_binary_silent() {
   run install "$(arc 1.0.0-rc.3)"
   expect_rc 1
   expect_out "não respondeu ao initialize"
+  expect_out "glibc é 2.39 ou mais recente"
+  expect_out "$INSTALL doctor"
   expect_root_empty
   end
 }

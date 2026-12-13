@@ -268,7 +268,7 @@ sys.exit(1)
 
 check_binary() { # $1 binário, $2 versão esperada
   local info name version
-  info="$(probe_server "$1")" || die "o binário não respondeu ao initialize: $1"
+  info="$(probe_server "$1")" || die "o binário não respondeu ao initialize: $1; confira se o glibc é 2.39 ou mais recente ($(self_cmd) doctor)"
   name="${info%% *}"
   version="${info#* }"
   [ "$name" = "$SERVER_NAME" ] || die "nome de servidor inesperado: $name"
