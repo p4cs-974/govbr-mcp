@@ -3,7 +3,7 @@ use std::net::{Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -34,6 +34,14 @@ enum PortalMode {
     ExpiryChoices,
     EvilLink,
     DelayedRender,
+    LandingShortcutAndEntrar,
+    DuplicateChoiceLabel,
+    PartialChoices,
+    InlinePdfChoice,
+    UntrustedChoiceHref,
+    UntrustedBaseHref,
+    UntrustedFormAction,
+    JavascriptControl,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -57,6 +65,13 @@ struct PortalState {
     download_requests: usize,
     noop_choice_clicks: usize,
     loading_hits: usize,
+    choice_clicks: usize,
+    inline_pdf_hits: usize,
+    /// Makes the attachment choice answer only after a delay (cancel-during-download scenario).
+    slow_attachment: bool,
+    /// Sign-in page hands the tab to the evil origin once authenticated.
+    signin_redirect_evil: bool,
+    signin_evil_attempts: usize,
 }
 
 impl PortalState {
@@ -75,6 +90,11 @@ impl PortalState {
             download_requests: 0,
             noop_choice_clicks: 0,
             loading_hits: 0,
+            choice_clicks: 0,
+            inline_pdf_hits: 0,
+            slow_attachment: false,
+            signin_redirect_evil: false,
+            signin_evil_attempts: 0,
         }
     }
 }
@@ -152,8 +172,14 @@ impl Drop for PortalServer {
     }
 }
 
+/// Stands in for the attacker origin. A hit is an HTTP request that actually reached it (bytes read
+/// on an accepted socket): that is the page-level leak the Browse allowlist must prevent. Bare TCP
+/// connections with no request (browser preconnect) are counted separately as `connections`.
 struct EvilServer {
     port: u16,
+    connections: Arc<AtomicUsize>,
+    hits: Arc<AtomicUsize>,
+    request_lines: Arc<Mutex<Vec<String>>>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -165,13 +191,26 @@ impl EvilServer {
         listener.set_nonblocking(true).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
+        let connections = Arc::new(AtomicUsize::new(0));
+        let connection_counter = Arc::clone(&connections);
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hit_counter = Arc::clone(&hits);
+        let request_lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let lines_sink = Arc::clone(&request_lines);
         let thread = std::thread::spawn(move || {
             while !stop_flag.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        connection_counter.fetch_add(1, Ordering::SeqCst);
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
                         let mut buf = [0u8; 2048];
-                        let _ = stream.read(&mut buf);
+                        if let Ok(n) = stream.read(&mut buf)
+                            && n > 0
+                        {
+                            hit_counter.fetch_add(1, Ordering::SeqCst);
+                            let first = String::from_utf8_lossy(&buf[..n]).replace("\r\n", " | ");
+                            lines_sink.lock().unwrap().push(first);
+                        }
                         let body = "<html><head><title>Evil CANARY_EVIL_ORIGIN_888</title></head><body>CANARY_EVIL_ORIGIN_888</body></html>";
                         let resp = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -190,9 +229,27 @@ impl EvilServer {
         });
         Self {
             port,
+            connections,
+            hits,
+            request_lines,
             stop,
             thread: Some(thread),
         }
+    }
+
+    /// HTTP requests that reached the evil origin.
+    fn hits(&self) -> usize {
+        self.hits.load(Ordering::SeqCst)
+    }
+
+    /// Request lines received by the evil origin (test-local diagnostics, never sent to govbr-mcp output).
+    fn request_lines(&self) -> Vec<String> {
+        self.request_lines.lock().unwrap().clone()
+    }
+
+    /// TCP connections accepted, with or without a request (diagnostic only).
+    fn connections(&self) -> usize {
+        self.connections.load(Ordering::SeqCst)
     }
 }
 
@@ -292,6 +349,7 @@ fn handle_signin_host(
                 let mut st = state.lock().unwrap();
                 st.signin_hits += 1;
             }
+            // One-shot: after the first navigation the script stops, so a refused navigation is tried once.
             let body = format!(
                 r#"<!doctype html>
 <html lang="pt-BR">
@@ -304,12 +362,21 @@ fn handle_signin_host(
   <p>CANARY_SIGNIN_PASS_777 CANARY_SECRET_CPF_98765432100</p>
   <script>
     console.log("CANARY_CONSOLE_555");
-    setInterval(async () => {{
+    let done = false;
+    const timer = setInterval(async () => {{
+      if (done) {{ return; }}
       try {{
-        const r = await fetch('/auth-check');
+        const r = await fetch('/auth-check', {{ cache: 'no-store' }});
         const j = await r.json();
         if (j.authenticated) {{
-          window.location.href = 'http://127.0.0.1:{port}/home?canary=CANARY_QUERY_123';
+          done = true;
+          clearInterval(timer);
+          if (j.evil) {{
+            await fetch('/signin-evil-attempt', {{ method: 'POST' }});
+            window.location.href = j.evil;
+          }} else {{
+            window.location.href = 'http://127.0.0.1:{port}/home?canary=CANARY_QUERY_123';
+          }}
         }}
       }} catch {{}}
     }}, 100);
@@ -320,8 +387,24 @@ fn handle_signin_host(
             write_html(stream, &body);
         }
         "/auth-check" => {
-            let auth = state.lock().unwrap().authenticated;
-            let body = format!(r#"{{"authenticated":{auth}}}"#);
+            let (auth, evil_target) = {
+                let st = state.lock().unwrap();
+                let evil_target = if st.signin_redirect_evil {
+                    st.evil_port
+                } else {
+                    None
+                };
+                (st.authenticated, evil_target)
+            };
+            let evil = match (auth, evil_target) {
+                (true, Some(ep)) => {
+                    format!(
+                        "\"http://127.0.0.1:{ep}/CANARY_EVIL_ORIGIN_888?canary=CANARY_QUERY_123\""
+                    )
+                }
+                _ => "null".to_string(),
+            };
+            let body = format!(r#"{{"authenticated":{auth},"evil":{evil}}}"#);
             write_response(
                 stream,
                 "200 OK",
@@ -329,6 +412,10 @@ fn handle_signin_host(
                 &[("Cache-Control", "no-store")],
                 body.as_bytes(),
             );
+        }
+        "/signin-evil-attempt" => {
+            state.lock().unwrap().signin_evil_attempts += 1;
+            write_response(stream, "204 No Content", "text/plain", &[], &[]);
         }
         _ => write_response(stream, "404 Not Found", "text/plain", &[], b"not found"),
     }
@@ -341,7 +428,7 @@ fn handle_portal_host(
     query: &str,
     state: &Arc<Mutex<PortalState>>,
 ) {
-    let (mode, authenticated, expired, delayed_phase, evil_port, test_pid) = {
+    let (mode, authenticated, expired, delayed_phase, evil_port, test_pid, slow) = {
         let st = state.lock().unwrap();
         (
             st.mode,
@@ -350,11 +437,44 @@ fn handle_portal_host(
             st.delayed_phase,
             st.evil_port,
             st.test_pid,
+            st.slow_attachment,
         )
     };
 
     match path {
         "/" => match mode {
+            PortalMode::LandingShortcutAndEntrar => {
+                if authenticated {
+                    render_shortcut_home(stream);
+                } else {
+                    // Public landing: the CNIS shortcut leads to sign-in, and gov.br login is offered too.
+                    let body = portal_html(
+                        "Meu INSS",
+                        &format!(
+                            r#"<h1>Meu INSS</h1>
+<button type="button" onclick="window.location.href='http://localhost:{port}/signin?canary=CANARY_QUERY_123'">Extrato de Contribuições (CNIS)</button>
+<button type="button">Entrar com gov.br</button>"#
+                        ),
+                    );
+                    write_html(stream, &body);
+                }
+            }
+            PortalMode::JavascriptControl => {
+                let body = portal_html(
+                    "Meu INSS JS Control",
+                    r#"<h1>Meu INSS</h1>
+<a href="javascript:void(0)" onclick="window.location.href='/cnis?canary=CANARY_QUERY_123'">Extrato de Contribuições (CNIS)</a>"#,
+                );
+                write_html(stream, &body);
+            }
+            PortalMode::DuplicateChoiceLabel
+            | PortalMode::PartialChoices
+            | PortalMode::InlinePdfChoice
+            | PortalMode::UntrustedChoiceHref
+            | PortalMode::UntrustedBaseHref
+            | PortalMode::UntrustedFormAction => {
+                render_choices_page(stream, mode, port, evil_port, test_pid, slow);
+            }
             PortalMode::ShortcutHome => {
                 if !authenticated {
                     let loc = format!("http://localhost:{port}/signin?canary=CANARY_QUERY_123");
@@ -380,7 +500,7 @@ fn handle_portal_host(
                 write_html(stream, &body);
             }
             PortalMode::UnverifiedChoice => {
-                render_choices_page(stream, mode, test_pid, false);
+                render_choices_page(stream, mode, port, evil_port, test_pid, false);
             }
             PortalMode::DuplicateBaixar => {
                 let body = portal_html(
@@ -392,7 +512,7 @@ fn handle_portal_host(
                 write_html(stream, &body);
             }
             PortalMode::ExpiryChoices => {
-                render_choices_page(stream, mode, test_pid, false);
+                render_choices_page(stream, mode, port, evil_port, test_pid, false);
             }
             PortalMode::EvilLink => {
                 let other = evil_port.expect("evil_port set");
@@ -445,7 +565,7 @@ fn handle_portal_host(
                     st.baixar_clicks += 1;
                 }
             }
-            render_choices_page(stream, mode, test_pid, false);
+            render_choices_page(stream, mode, port, evil_port, test_pid, slow);
         }
         "/baixar-hit" => {
             state.lock().unwrap().baixar_clicks += 1;
@@ -454,6 +574,39 @@ fn handle_portal_host(
         "/noop-choice" => {
             state.lock().unwrap().noop_choice_clicks += 1;
             write_response(stream, "204 No Content", "text/plain", &[], &[]);
+        }
+        "/choice-hit" => {
+            state.lock().unwrap().choice_clicks += 1;
+            write_response(stream, "204 No Content", "text/plain", &[], &[]);
+        }
+        "/inline-pdf.pdf" => {
+            // Same-tab navigation to a PDF shown inline: no Content-Disposition, so it is not a download.
+            state.lock().unwrap().inline_pdf_hits += 1;
+            write_response(
+                stream,
+                "200 OK",
+                "application/pdf",
+                &[("Cache-Control", "no-store")],
+                &minimal_pdf_bytes(),
+            );
+        }
+        "/download-slow.pdf" => {
+            // Counts the request when the click reaches the server, then answers late so a client
+            // cancel can land while the download is still in flight.
+            state.lock().unwrap().download_requests += 1;
+            std::thread::sleep(Duration::from_secs(3));
+            let filename = format!("govbr-v107-e2e-{test_pid}-slow.pdf");
+            let disp = format!("attachment; filename=\"{filename}\"");
+            write_response(
+                stream,
+                "200 OK",
+                "application/pdf",
+                &[
+                    ("Content-Disposition", &disp),
+                    ("Cache-Control", "no-store"),
+                ],
+                &minimal_pdf_bytes(),
+            );
         }
         "/download-http.pdf" => {
             state.lock().unwrap().download_requests += 1;
@@ -528,8 +681,78 @@ fn render_shortcut_home(stream: &mut TcpStream) {
     write_html(stream, &body);
 }
 
-fn render_choices_page(stream: &mut TcpStream, mode: PortalMode, test_pid: u32, _unused: bool) {
-    let content = match mode {
+fn render_choices_page(
+    stream: &mut TcpStream,
+    mode: PortalMode,
+    portal_port: u16,
+    evil_port: Option<u16>,
+    test_pid: u32,
+    slow: bool,
+) {
+    let (head_extra, content) = match mode {
+        PortalMode::UntrustedChoiceHref => {
+            let other = evil_port.expect("evil_port set");
+            (
+                String::new(),
+                format!(
+                    r#"<h1>Opções do CNIS</h1>
+<a href="http://127.0.0.1:{other}/CANARY_EVIL_ORIGIN_888" onclick="fetch('/choice-hit?canary=CANARY_QUERY_123', {{method:'POST'}})">Vínculos e contribuições</a>
+<button type="button">Vínculos, contribuições e remunerações</button>
+<button type="button">Contribuições por Ano Civil (a partir de 11/2019)</button>"#
+                ),
+            )
+        }
+        PortalMode::UntrustedBaseHref => {
+            let other = evil_port.expect("evil_port set");
+            (
+                format!(r#"<base href="http://127.0.0.1:{other}/">"#),
+                format!(
+                    r#"<h1>Opções do CNIS</h1>
+<a href="/CANARY_EVIL_ORIGIN_888" onclick="fetch('http://127.0.0.1:{portal_port}/choice-hit?canary=CANARY_QUERY_123', {{method:'POST'}})">Vínculos e contribuições</a>
+<button type="button">Vínculos, contribuições e remunerações</button>
+<button type="button">Contribuições por Ano Civil (a partir de 11/2019)</button>"#
+                ),
+            )
+        }
+        PortalMode::UntrustedFormAction => {
+            let other = evil_port.expect("evil_port set");
+            (
+                String::new(),
+                format!(
+                    r#"<h1>Opções do CNIS</h1>
+<form action="/choice-hit?canary=CANARY_QUERY_123" method="post" onsubmit="event.preventDefault(); fetch('/choice-hit?canary=CANARY_QUERY_123', {{method:'POST'}});">
+  <label for="evil-choice-submit">Vínculos e contribuições</label>
+  <button id="evil-choice-submit" type="submit" formaction="http://127.0.0.1:{other}/CANARY_EVIL_ORIGIN_888"></button>
+</form>
+<button type="button">Vínculos, contribuições e remunerações</button>
+<button type="button">Contribuições por Ano Civil (a partir de 11/2019)</button>"#
+                ),
+            )
+        }
+        _ => (String::new(), choices_content(mode, test_pid, slow)),
+    };
+    let body = portal_html_with_head("Opções do Extrato", &head_extra, &content);
+    write_html(stream, &body);
+}
+
+/// Inner markup of the choices page. The attachment choice (default arm) is a plain same-tab link.
+fn choices_content(mode: PortalMode, test_pid: u32, slow: bool) -> String {
+    match mode {
+        PortalMode::DuplicateChoiceLabel => r#"<h1>Opções do CNIS</h1>
+<button type="button" onclick="fetch('/choice-hit?canary=CANARY_QUERY_123', {method:'POST'})">Vínculos e contribuições</button>
+<button type="button" onclick="fetch('/choice-hit?canary=CANARY_QUERY_123', {method:'POST'})">Vínculos e contribuições</button>
+<button type="button" onclick="fetch('/choice-hit?canary=CANARY_QUERY_123', {method:'POST'})">Vínculos, contribuições e remunerações</button>
+<button type="button" onclick="fetch('/choice-hit?canary=CANARY_QUERY_123', {method:'POST'})">Contribuições por Ano Civil (a partir de 11/2019)</button>"#
+            .to_string(),
+        PortalMode::PartialChoices => r#"<h1>Opções do CNIS</h1>
+<button type="button" onclick="fetch('/choice-hit?canary=CANARY_QUERY_123', {method:'POST'})">Vínculos e contribuições</button>
+<button type="button" onclick="fetch('/choice-hit?canary=CANARY_QUERY_123', {method:'POST'})">Contribuições por Ano Civil (a partir de 11/2019)</button>"#
+            .to_string(),
+        PortalMode::InlinePdfChoice => r#"<h1>Opções do CNIS</h1>
+<a href="/inline-pdf.pdf?canary=CANARY_QUERY_123">Vínculos e contribuições</a>
+<button type="button" onclick="fetch('/choice-hit?canary=CANARY_QUERY_123', {method:'POST'})">Vínculos, contribuições e remunerações</button>
+<button type="button" onclick="fetch('/choice-hit?canary=CANARY_QUERY_123', {method:'POST'})">Contribuições por Ano Civil (a partir de 11/2019)</button>"#
+            .to_string(),
         PortalMode::SearchHome => {
             let blob_name = format!("govbr-v107-e2e-{test_pid}-blob.pdf");
             format!(
@@ -572,22 +795,68 @@ fn render_choices_page(stream: &mut TcpStream, mode: PortalMode, test_pid: u32, 
   }, 80);
 </script>"#
             .to_string(),
-        _ => r#"<h1>Opções do CNIS</h1>
-<button type="button">Vínculos e contribuições</button>
-<a href="/download-http.pdf?canary=CANARY_QUERY_123">Vínculos, contribuições e remunerações</a>
+        _ => {
+            let href = if slow {
+                "/download-slow.pdf"
+            } else {
+                "/download-http.pdf"
+            };
+            format!(
+                r#"<h1>Opções do CNIS</h1>
+<button type="button" onclick="fetch('/choice-hit?canary=CANARY_QUERY_123', {{method:'POST'}})">Vínculos e contribuições</button>
+<a href="{href}?canary=CANARY_QUERY_123">Vínculos, contribuições e remunerações</a>
 <button type="button">Contribuições por Ano Civil (a partir de 11/2019)</button>"#
-            .to_string(),
-    };
-    let body = portal_html("Opções do Extrato", &content);
-    write_html(stream, &body);
+            )
+        }
+    }
+}
+
+/// Network-only evidence (A5): the attachment choice is a plain `<a href>` with no `download` attribute,
+/// no onclick and no blob or data URL, so the page's blob and data hooks cannot fire. A download observed
+/// for it can only come from the `content-disposition: attachment` response, which is the signal we count.
+#[test]
+fn attachment_fixture_is_plain_link_so_download_evidence_is_network_only() {
+    for slow in [false, true] {
+        let html = choices_content(PortalMode::ShortcutHome, 4242, slow);
+        let attachment = if slow {
+            "/download-slow.pdf"
+        } else {
+            "/download-http.pdf"
+        };
+        let open = format!("<a href=\"{attachment}?canary=");
+        let start = html
+            .find(&open)
+            .unwrap_or_else(|| panic!("attachment choice is not a plain link: {html}"));
+        let end = start + html[start..].find("</a>").expect("anchor closes");
+        let anchor = &html[start..end];
+        assert!(
+            !anchor.contains(" download"),
+            "anchor has a download attribute: {anchor}"
+        );
+        assert!(
+            !anchor.contains("onclick"),
+            "anchor has a click handler: {anchor}"
+        );
+        for hook in ["createObjectURL", "Blob", "data:", "blob:"] {
+            assert!(
+                !html.contains(hook),
+                "choices page has {hook}, which would feed the page hooks"
+            );
+        }
+    }
 }
 
 fn portal_html(title: &str, inner: &str) -> String {
+    portal_html_with_head(title, "", inner)
+}
+
+fn portal_html_with_head(title: &str, head_extra: &str, inner: &str) -> String {
     format!(
         r#"<!doctype html>
 <html lang="pt-BR">
 <head>
   <meta charset="utf-8">
+  {head_extra}
   <title>{title} CANARY_TITLE_666</title>
 </head>
 <body>
@@ -673,27 +942,58 @@ struct FakeZenity {
 }
 
 impl FakeZenity {
-    fn new(tag: &str, exit_code: u8) -> Self {
-        let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+    fn dir_for(tag: &str) -> PathBuf {
+        Path::new(env!("CARGO_TARGET_TMPDIR"))
             .join("automation-e2e-zenity")
-            .join(tag);
+            .join(format!("{}-{tag}", std::process::id()))
+    }
+
+    fn with_script(tag: &str, body: &str) -> Self {
+        let dir = Self::dir_for(tag);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let calls = dir.join("calls.log");
         let script = dir.join("zenity");
+        std::fs::write(&script, body).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        Self { dir, calls }
+    }
+
+    fn new(tag: &str, exit_code: u8) -> Self {
+        let dir = Self::dir_for(tag);
+        let calls = dir.join("calls.log");
         let body = format!(
             "#!/bin/sh\necho called >> '{}'\nexit {exit_code}\n",
             calls.display()
         );
-        std::fs::write(&script, body).unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        Self { dir, calls }
+        Self::with_script(tag, &body)
+    }
+
+    /// First invocation records itself, creates `started`, and sleeps until reaped on cancel.
+    /// Subsequent invocations record themselves and approve (`exit 0`).
+    fn hang_then_approve(tag: &str) -> (Self, PathBuf) {
+        let dir = Self::dir_for(tag);
+        let calls = dir.join("calls.log");
+        let started = dir.join("started");
+        let body = format!(
+            "#!/bin/sh\necho called >> '{}'\nif [ ! -f '{}' ]; then\n  : > '{}'\n  exec sleep 30\nfi\nexit 0\n",
+            calls.display(),
+            started.display(),
+            started.display(),
+        );
+        (Self::with_script(tag, &body), started)
     }
 
     fn call_count(&self) -> usize {
         std::fs::read_to_string(&self.calls)
             .map(|raw| raw.lines().count())
             .unwrap_or(0)
+    }
+}
+
+impl Drop for FakeZenity {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
@@ -911,6 +1211,12 @@ impl E2eHarness {
         let (code, stderr, transcript) = wire.finish();
         assert_eq!(code, Some(0), "govbr-mcp exited with non-zero code");
 
+        // The portal and sign-in origins are the test's own URLs: no response or stderr line may carry them.
+        let port = self.server.port;
+        let mut forbidden: Vec<String> = extra_forbidden.to_vec();
+        forbidden.push(format!("127.0.0.1:{port}"));
+        forbidden.push(format!("localhost:{port}"));
+
         let stderr_str = String::from_utf8_lossy(&stderr);
         for canary in CANARIES {
             assert!(
@@ -925,7 +1231,7 @@ impl E2eHarness {
                 );
             }
         }
-        for forbidden in extra_forbidden {
+        for forbidden in &forbidden {
             assert!(
                 !stderr_str.contains(forbidden),
                 "forbidden string {forbidden} leaked in stderr: {stderr_str}"
@@ -946,10 +1252,12 @@ impl E2eHarness {
 
 impl Drop for E2eHarness {
     fn drop(&mut self) {
-        // Ensure child exits before verifying/closing any leftover group tabs on panic.
+        // Cleanup guard: runs on panic too, so it must never panic itself (a second panic aborts).
+        // Ensure child exits before closing any leftover group tabs.
         drop(self.wire.take());
-        let leftover = browse_tabs_in_group(&self.group);
-        if !leftover.is_empty() {
+        if let Some(leftover) = try_browse_tabs_in_group(&self.group)
+            && !leftover.is_empty()
+        {
             let _ = Command::new("browse")
                 .args(["tabs", "--action", "close", "--group", &self.group])
                 .output();
@@ -958,18 +1266,59 @@ impl Drop for E2eHarness {
     }
 }
 
-fn browse_tabs_in_group(group: &str) -> Vec<Value> {
+/// Lists the tabs of one group. `None` when the Browse call itself fails.
+fn try_browse_tabs_in_group(group: &str) -> Option<Vec<Value>> {
     let out = Command::new("browse")
         .args(["tabs", "--action", "list", "--group", group])
         .output()
-        .expect("run browse tabs --action list");
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let parsed: Value = serde_json::from_slice(&out.stdout).ok()?;
+    Some(parsed["tabs"].as_array().cloned().unwrap_or_default())
+}
+
+fn browse_tabs_in_group(group: &str) -> Vec<Value> {
+    try_browse_tabs_in_group(group).expect("browse tabs --action list failed")
+}
+
+/// Fails if any tab of our group sits on the attacker origin. Reads only the url Browse reports for our tabs.
+fn assert_tab_not_on_port(group: &str, port: u16) {
+    let tabs = browse_tabs_in_group(group);
+    for tab in &tabs {
+        let url = tab["url"].as_str().expect("tabs list gives each tab a url");
+        let on_attacker = [format!("127.0.0.1:{port}/"), format!("127.0.0.1:{port}?")]
+            .iter()
+            .any(|prefix| url.contains(prefix.as_str()))
+            || url.ends_with(&format!("127.0.0.1:{port}"));
+        assert!(!on_attacker, "a tab of our group is on the attacker origin");
+    }
+}
+
+/// User-side close of one group, exactly as the user would close our window: only that group.
+fn browse_close_group_as_user(group: &str) {
+    let args = json!({ "action": "close", "group": group }).to_string();
+    let out = Command::new("browse")
+        .args(["tabs", "--json", &args])
+        .output()
+        .expect("run browse tabs --json close");
     assert!(
         out.status.success(),
-        "browse tabs list failed: {}",
+        "browse tabs close of {group} failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let parsed: Value = serde_json::from_slice(&out.stdout).expect("valid browse tabs JSON");
-    parsed["tabs"].as_array().cloned().unwrap_or_default()
+}
+
+fn wait_until_path(desc: &str, path: &Path) {
+    let deadline = Instant::now() + STATE_WAIT_TIMEOUT;
+    while Instant::now() < deadline {
+        if path.exists() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    panic!("timed out waiting for file ({desc}): {}", path.display());
 }
 
 fn downloads_dir() -> Option<PathBuf> {
@@ -1223,10 +1572,25 @@ fn e2e_wrong_origin_redirect_blocked_as_untrusted_origin() {
 
     assert_eq!(start["status"], "untrusted_origin");
     assert_eq!(start["screen"], "untrusted");
+    // The untrusted href is refused before the click, so no request reaches the attacker origin.
+    assert_eq!(
+        evil.hits(),
+        0,
+        "evil origin received requests {:?} (connections: {})",
+        evil.request_lines(),
+        evil.connections()
+    );
 
     let stop = h.call_automation(json!({ "action": "stop" }));
     assert_eq!(stop["status"], "stopped");
     assert_eq!(stop["acted"], true);
+    assert_eq!(
+        evil.hits(),
+        0,
+        "evil origin received requests after stop {:?} (connections: {})",
+        evil.request_lines(),
+        evil.connections()
+    );
 
     h.finish_and_assert_clean(&[evil_port.to_string()]);
 }
@@ -1283,6 +1647,476 @@ fn e2e_client_cancel_mid_call_then_resume_succeeds() {
             .any(|msg| msg["id"] == json!(cancelled_id)),
         "cancelled request {cancelled_id} received a late response"
     );
+
+    let stop = h.call_automation(json!({ "action": "stop" }));
+    assert_eq!(stop["status"], "stopped");
+    assert_eq!(stop["acted"], true);
+
+    h.finish_and_assert_clean(&[]);
+}
+
+#[test]
+#[ignore = "real Browse E2E; run with --features e2e-portal --test automation_e2e -- --ignored --test-threads=1"]
+fn e2e_inline_pdf_choice_is_unverified_not_observed() {
+    let mut h = E2eHarness::new(PortalMode::InlinePdfChoice, true, None);
+
+    let start = h.call_automation(json!({ "action": "start" }));
+    assert_eq!(start["status"], "choice_required");
+    assert_eq!(start["screen"], "choices");
+
+    let dl = h.call_automation(json!({
+        "action": "download",
+        "choice": "vinculos_contribuicoes"
+    }));
+    assert_eq!(
+        dl["status"], "download_requested_unverified",
+        "an inline PDF in the same tab is not a download: {dl}"
+    );
+    assert_eq!(dl["download"], "requested_unverified");
+    assert_eq!(dl["acted"], true);
+    h.server
+        .wait_until("choice navigated the tab to the inline PDF", |st| {
+            st.inline_pdf_hits > 0
+        });
+
+    let repeat = h.call_automation(json!({
+        "action": "download",
+        "choice": "vinculos_contribuicoes"
+    }));
+    assert_eq!(repeat["status"], "download_already_requested");
+    assert_eq!(repeat["acted"], false);
+    assert_eq!(h.server.state.lock().unwrap().inline_pdf_hits, 1);
+
+    let stop = h.call_automation(json!({ "action": "stop" }));
+    assert_eq!(stop["status"], "stopped");
+    assert_eq!(stop["acted"], true);
+
+    h.finish_and_assert_clean(&[]);
+}
+
+#[test]
+#[ignore = "real Browse E2E; run with --features e2e-portal --test automation_e2e -- --ignored --test-threads=1"]
+fn e2e_landing_shortcut_and_entrar_is_sign_in_required_on_first_login() {
+    let mut h = E2eHarness::new(PortalMode::LandingShortcutAndEntrar, false, None);
+
+    let start = h.call_automation(json!({ "action": "start" }));
+    assert_eq!(
+        start["status"], "sign_in_required",
+        "first login must not read as an expired session: {start}"
+    );
+    assert_eq!(start["screen"], "sign_in");
+    assert_eq!(start["acted"], true);
+    h.assert_tabs_count(1);
+
+    h.server.state.lock().unwrap().authenticated = true;
+    h.server
+        .wait_until("sign-in page redirects to /home", |st| st.home_hits > 0);
+
+    let resume = h.call_automation(json!({ "action": "resume" }));
+    assert_eq!(resume["status"], "choice_required");
+    assert_eq!(resume["screen"], "choices");
+    assert_eq!(resume["acted"], true);
+
+    let stop = h.call_automation(json!({ "action": "stop" }));
+    assert_eq!(stop["status"], "stopped");
+    assert_eq!(stop["acted"], true);
+
+    h.finish_and_assert_clean(&[]);
+}
+
+#[test]
+#[ignore = "real Browse E2E; run with --features e2e-portal --test automation_e2e -- --ignored --test-threads=1"]
+fn e2e_duplicate_choice_label_is_ambiguous_with_no_clicks() {
+    let mut h = E2eHarness::new(PortalMode::DuplicateChoiceLabel, true, None);
+
+    let start = h.call_automation(json!({ "action": "start" }));
+    assert_eq!(start["status"], "ambiguous_control");
+    assert_eq!(start["screen"], "choices");
+
+    let dl = h.call_automation(json!({
+        "action": "download",
+        "choice": "vinculos_contribuicoes"
+    }));
+    assert_eq!(dl["status"], "ambiguous_control");
+    assert_eq!(dl["download"], "none");
+    assert_eq!(dl["acted"], false);
+    assert_eq!(h.server.state.lock().unwrap().choice_clicks, 0);
+
+    let stop = h.call_automation(json!({ "action": "stop" }));
+    assert_eq!(stop["status"], "stopped");
+    assert_eq!(stop["acted"], true);
+
+    h.finish_and_assert_clean(&[]);
+}
+
+#[test]
+#[ignore = "real Browse E2E; run with --features e2e-portal --test automation_e2e -- --ignored --test-threads=1"]
+fn e2e_partial_choice_set_is_unrecognized_with_no_clicks() {
+    let mut h = E2eHarness::new(PortalMode::PartialChoices, true, None);
+
+    let start = h.call_automation(json!({ "action": "start" }));
+    assert_eq!(start["status"], "unrecognized_screen");
+    assert_eq!(start["screen"], "unknown");
+
+    let dl = h.call_automation(json!({
+        "action": "download",
+        "choice": "vinculos_contribuicoes"
+    }));
+    assert_eq!(dl["status"], "unrecognized_screen");
+    assert_eq!(dl["download"], "none");
+    assert_eq!(dl["acted"], false);
+    assert_eq!(h.server.state.lock().unwrap().choice_clicks, 0);
+
+    let stop = h.call_automation(json!({ "action": "stop" }));
+    assert_eq!(stop["status"], "stopped");
+    assert_eq!(stop["acted"], true);
+
+    h.finish_and_assert_clean(&[]);
+}
+
+#[test]
+#[ignore = "real Browse E2E; run with --features e2e-portal --test automation_e2e -- --ignored --test-threads=1"]
+fn e2e_sign_in_side_redirect_to_evil_origin_is_untrusted() {
+    let evil = EvilServer::start();
+    let evil_port = evil.port;
+    let mut h = E2eHarness::new(PortalMode::ShortcutHome, false, Some(evil_port));
+    h.server.state.lock().unwrap().signin_redirect_evil = true;
+
+    let start = h.call_automation(json!({ "action": "start" }));
+    assert_eq!(start["status"], "sign_in_required");
+    assert_eq!(start["screen"], "sign_in");
+
+    h.server.state.lock().unwrap().authenticated = true;
+    h.server.wait_until(
+        "sign-in page tried to hand the tab to the evil origin",
+        |st| st.signin_evil_attempts > 0,
+    );
+    // Let the refused navigation settle before the engine looks at the tab.
+    std::thread::sleep(Duration::from_secs(1));
+
+    let resume = h.call_automation(json!({ "action": "resume" }));
+    assert_eq!(resume["status"], "untrusted_origin", "{resume}");
+    assert_eq!(resume["acted"], false);
+    // The redirect is the page's own navigation, not a click of ours, so no pre-check can stop it and
+    // Browse stops it only after its first request. What must hold: the tab is not left on the attacker.
+    assert_tab_not_on_port(&h.group, evil_port);
+    // Recorded, not forbidden: the first request may reach the attacker origin before Browse refuses it.
+    eprintln!(
+        "[e2e_sign_in_redirect] evil origin hits after the page-initiated redirect: {} (connections: {})",
+        evil.hits(),
+        evil.connections()
+    );
+
+    let stop = h.call_automation(json!({ "action": "stop" }));
+    assert_eq!(stop["status"], "stopped");
+    assert_eq!(stop["acted"], true);
+
+    h.finish_and_assert_clean(&[evil_port.to_string()]);
+}
+
+#[test]
+#[ignore = "real Browse E2E; run with --features e2e-portal --test automation_e2e -- --ignored --test-threads=1"]
+fn e2e_stdin_close_with_live_tab_closes_group_and_exits() {
+    let mut h = E2eHarness::new(PortalMode::ShortcutHome, false, None);
+
+    let start = h.call_automation(json!({ "action": "start" }));
+    assert_eq!(start["status"], "sign_in_required");
+    h.assert_tabs_count(1);
+
+    // No stop: closing stdin is the only shutdown signal. Clean exit and an empty group are both required.
+    h.finish_and_assert_clean(&[]);
+}
+
+#[test]
+#[ignore = "real Browse E2E; run with --features e2e-portal --test automation_e2e -- --ignored --test-threads=1"]
+fn e2e_user_closed_window_is_tab_lost_then_stop_is_idempotent() {
+    let mut h = E2eHarness::new(PortalMode::ShortcutHome, false, None);
+
+    let start = h.call_automation(json!({ "action": "start" }));
+    assert_eq!(start["status"], "sign_in_required");
+    h.assert_tabs_count(1);
+
+    let group = h.group.clone();
+    browse_close_group_as_user(&group);
+    h.assert_tabs_count(0);
+
+    let resume = h.call_automation(json!({ "action": "resume" }));
+    assert_eq!(resume["status"], "tab_lost");
+    assert_eq!(resume["download"], "none");
+    assert_eq!(resume["acted"], false);
+
+    let stop = h.call_automation(json!({ "action": "stop" }));
+    assert_eq!(stop["status"], "stopped");
+    assert_eq!(stop["acted"], false);
+
+    h.finish_and_assert_clean(&[]);
+}
+
+#[test]
+#[ignore = "real Browse E2E; run with --features e2e-portal --test automation_e2e -- --ignored --test-threads=1"]
+fn e2e_stop_start_then_same_choice_download_is_refused() {
+    let zenity = FakeZenity::new("stop-start-latch", 0);
+    let mut h = E2eHarness::with_consent(PortalMode::ShortcutHome, true, &zenity);
+
+    let start = h.call_automation(json!({ "action": "start" }));
+    assert_eq!(start["status"], "choice_required");
+
+    let dl = h.call_automation(json!({
+        "action": "download",
+        "choice": "vinculos_contribuicoes_remuneracoes",
+        "salary_confirmed": true
+    }));
+    assert_eq!(dl["status"], "download_observed");
+    assert_eq!(h.server.state.lock().unwrap().download_requests, 1);
+    assert_eq!(zenity.call_count(), 1);
+
+    let stop = h.call_automation(json!({ "action": "stop" }));
+    assert_eq!(stop["status"], "stopped");
+    assert_eq!(stop["acted"], true);
+
+    let restart = h.call_automation(json!({ "action": "start" }));
+    assert_eq!(restart["status"], "choice_required");
+    assert_eq!(restart["acted"], true);
+    h.assert_tabs_count(1);
+
+    let again = h.call_automation(json!({
+        "action": "download",
+        "choice": "vinculos_contribuicoes_remuneracoes",
+        "salary_confirmed": true
+    }));
+    assert_eq!(
+        again["status"], "download_already_requested",
+        "the same choice must not be clicked again after stop and start: {again}"
+    );
+    assert_eq!(again["acted"], false);
+    assert_eq!(h.server.state.lock().unwrap().download_requests, 1);
+    // Process latch blocks before spawning Zenity a second time.
+    assert_eq!(zenity.call_count(), 1);
+
+    // Cross-session latch hit on the salary choice must NOT block a different choice in the new session.
+    let other = h.call_automation(json!({
+        "action": "download",
+        "choice": "vinculos_contribuicoes"
+    }));
+    assert_eq!(other["status"], "download_requested_unverified", "{other}");
+    assert_eq!(other["download"], "requested_unverified");
+    assert_eq!(other["acted"], true);
+    h.server
+        .wait_until("second-session choice click hit /choice-hit", |st| {
+            st.choice_clicks == 1
+        });
+    assert_eq!(h.server.state.lock().unwrap().download_requests, 1);
+    assert_eq!(zenity.call_count(), 1);
+
+    let stop = h.call_automation(json!({ "action": "stop" }));
+    assert_eq!(stop["status"], "stopped");
+    assert_eq!(stop["acted"], true);
+
+    h.finish_and_assert_clean(&[]);
+}
+
+#[test]
+#[ignore = "real Browse E2E; run with --features e2e-portal --test automation_e2e -- --ignored --test-threads=1"]
+fn e2e_cancel_mid_download_then_download_again_does_not_click() {
+    let zenity = FakeZenity::new("cancel-mid-dl", 0);
+    let mut h = E2eHarness::with_consent(PortalMode::ShortcutHome, true, &zenity);
+    h.server.state.lock().unwrap().slow_attachment = true;
+
+    let start = h.call_automation(json!({ "action": "start" }));
+    assert_eq!(start["status"], "choice_required");
+
+    let cancelled_id = h.wire().send_request(
+        "tools/call",
+        json!({
+            "name": "cnis_automation",
+            "arguments": {
+                "action": "download",
+                "choice": "vinculos_contribuicoes_remuneracoes",
+                "salary_confirmed": true
+            }
+        }),
+    );
+    // Cancel only once Zenity approved and the click has reached the server.
+    h.server
+        .wait_until("choice click reached the slow attachment", |st| {
+            st.download_requests > 0
+        });
+    assert_eq!(zenity.call_count(), 1);
+    h.wire().send(json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/cancelled",
+        "params": {
+            "requestId": cancelled_id,
+            "reason": "client cancelled mid-download"
+        }
+    }));
+    // rmcp suppresses the wire response for a cancelled request, while server.rs invokes
+    // automation.cancelled() (Status::Cancelled, leaving the tab open instead of stopping).
+    assert!(
+        h.wire()
+            .try_wait_response(cancelled_id, Duration::from_millis(1200))
+            .is_none(),
+        "cancelled download {cancelled_id} should not emit a response"
+    );
+    h.assert_tabs_count(1);
+
+    let status_after = h.call_automation(json!({ "action": "status" }));
+    assert_ne!(status_after["status"], "stopped");
+    assert_eq!(status_after["status"], "download_requested_unverified");
+    assert_eq!(status_after["screen"], "choices");
+    assert_eq!(status_after["download"], "requested_unverified");
+
+    let again = h.call_automation(json!({
+        "action": "download",
+        "choice": "vinculos_contribuicoes_remuneracoes",
+        "salary_confirmed": true
+    }));
+    assert_eq!(again["status"], "download_already_requested", "{again}");
+    assert_eq!(again["acted"], false);
+    assert_eq!(zenity.call_count(), 1);
+
+    // Let the slow attachment finish, then confirm no second click ever reached the portal.
+    std::thread::sleep(Duration::from_secs(4));
+    assert_eq!(
+        h.server.state.lock().unwrap().download_requests,
+        1,
+        "a second click reached the portal"
+    );
+    assert_eq!(zenity.call_count(), 1);
+
+    let stop = h.call_automation(json!({ "action": "stop" }));
+    assert_eq!(stop["status"], "stopped");
+    assert_eq!(stop["acted"], true);
+
+    h.finish_and_assert_clean(&[]);
+}
+
+#[test]
+#[ignore = "real Browse E2E; run with --features e2e-portal --test automation_e2e -- --ignored --test-threads=1"]
+fn e2e_untrusted_target_href_base_uri_and_formaction_refused_before_click() {
+    let evil = EvilServer::start();
+    let evil_port = evil.port;
+
+    for mode in [
+        PortalMode::UntrustedChoiceHref,
+        PortalMode::UntrustedBaseHref,
+        PortalMode::UntrustedFormAction,
+    ] {
+        let mut h = E2eHarness::new(mode, true, Some(evil_port));
+
+        let start = h.call_automation(json!({ "action": "start" }));
+        assert_eq!(start["status"], "choice_required");
+        assert_eq!(start["screen"], "choices");
+
+        let dl = h.call_automation(json!({
+            "action": "download",
+            "choice": "vinculos_contribuicoes"
+        }));
+        assert_eq!(dl["status"], "untrusted_origin", "{dl}");
+        assert_eq!(dl["screen"], "untrusted", "{dl}");
+        assert_eq!(dl["download"], "none", "{dl}");
+        assert_eq!(dl["acted"], false, "{dl}");
+        assert_eq!(
+            evil.hits(),
+            0,
+            "evil origin received requests {:?} (connections: {})",
+            evil.request_lines(),
+            evil.connections()
+        );
+        assert_eq!(
+            h.server.state.lock().unwrap().choice_clicks,
+            0,
+            "untrusted target should never be clicked"
+        );
+
+        let stop = h.call_automation(json!({ "action": "stop" }));
+        assert_eq!(stop["status"], "stopped");
+        assert_eq!(stop["acted"], true);
+        h.finish_and_assert_clean(&[evil_port.to_string()]);
+    }
+
+    // Inert javascript:void(0) portal controls must continue working normally.
+    let mut h = E2eHarness::new(PortalMode::JavascriptControl, true, None);
+    let start = h.call_automation(json!({ "action": "start" }));
+    assert_eq!(start["status"], "choice_required", "{start}");
+    assert_eq!(start["screen"], "choices");
+    assert_eq!(start["acted"], true);
+    assert_eq!(h.server.state.lock().unwrap().baixar_clicks, 1);
+    assert_eq!(evil.hits(), 0);
+
+    let stop = h.call_automation(json!({ "action": "stop" }));
+    assert_eq!(stop["status"], "stopped");
+    assert_eq!(stop["acted"], true);
+    h.finish_and_assert_clean(&[]);
+}
+
+#[test]
+#[ignore = "real Browse E2E; run with --features e2e-portal --test automation_e2e -- --ignored --test-threads=1"]
+fn e2e_status_and_cancel_while_salary_consent_open_preserves_session_and_does_not_latch() {
+    let (zenity, started) = FakeZenity::hang_then_approve("status-cancel-consent");
+    let mut h = E2eHarness::with_consent(PortalMode::ShortcutHome, true, &zenity);
+
+    let start = h.call_automation(json!({ "action": "start" }));
+    assert_eq!(start["status"], "choice_required");
+    assert_eq!(start["screen"], "choices");
+    assert_eq!(start["download"], "none");
+
+    let cancelled_id = h.wire().send_request(
+        "tools/call",
+        json!({
+            "name": "cnis_automation",
+            "arguments": {
+                "action": "download",
+                "choice": "vinculos_contribuicoes_remuneracoes",
+                "salary_confirmed": true
+            }
+        }),
+    );
+    wait_until_path("fake zenity consent dialog opened", &started);
+    assert_eq!(zenity.call_count(), 1);
+
+    // Lock-free Snapshot must answer immediately with choice_required while Zenity holds the session lock.
+    let status_open = h.call_automation(json!({ "action": "status" }));
+    assert_eq!(status_open["status"], "choice_required", "{status_open}");
+    assert_eq!(status_open["screen"], "choices");
+    assert_eq!(status_open["download"], "none");
+    assert_eq!(status_open["acted"], false);
+    assert_ne!(status_open["status"], "busy");
+
+    h.wire().send(json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/cancelled",
+        "params": {
+            "requestId": cancelled_id,
+            "reason": "client cancelled while consent dialog open"
+        }
+    }));
+    assert!(
+        h.wire()
+            .try_wait_response(cancelled_id, Duration::from_millis(1200))
+            .is_none(),
+        "cancelled download {cancelled_id} should not emit a response"
+    );
+    h.assert_tabs_count(1);
+
+    let status_after = h.call_automation(json!({ "action": "status" }));
+    assert_ne!(status_after["status"], "stopped");
+    assert_eq!(status_after["status"], "choice_required");
+    assert_eq!(status_after["screen"], "choices");
+    assert_eq!(status_after["download"], "none");
+    assert_eq!(h.server.state.lock().unwrap().download_requests, 0);
+
+    // Cancel during consent must NOT set the latch: a subsequent download re-prompts and succeeds.
+    let dl = h.call_automation(json!({
+        "action": "download",
+        "choice": "vinculos_contribuicoes_remuneracoes",
+        "salary_confirmed": true
+    }));
+    assert_eq!(dl["status"], "download_observed", "{dl}");
+    assert_eq!(dl["download"], "observed");
+    assert_eq!(dl["acted"], true);
+    assert_eq!(zenity.call_count(), 2);
+    assert_eq!(h.server.state.lock().unwrap().download_requests, 1);
 
     let stop = h.call_automation(json!({ "action": "stop" }));
     assert_eq!(stop["status"], "stopped");

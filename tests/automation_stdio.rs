@@ -12,6 +12,7 @@ const PROTOCOL: &str = "2025-06-18";
 const USAGE: &str =
     "uso: govbr-mcp [--browse] [--automate-cnis] [--cnis-pdf CAMINHO | --pick-cnis]\n";
 const REPLY: Duration = Duration::from_secs(10);
+const SCHEMA_REFUSAL: &str = "failed to deserialize parameters";
 
 const FAKE_BROWSE_SH: &str = r#"#!/bin/sh
 d="$GOVBR_FAKE_BROWSE_STATE"
@@ -234,9 +235,41 @@ impl Wire {
         reply["result"]["structuredContent"].clone()
     }
 
-    fn rejected(&mut self, name: &str, arguments: Value) -> bool {
-        let reply = self.call(name, arguments);
-        reply.get("error").is_some() || reply["result"]["isError"] == json!(true)
+    /// The tool is not in the router: rmcp answers with JSON-RPC invalid params, message "tool not found".
+    fn assert_tool_missing(&mut self, name: &str, arguments: Value) {
+        let reply = self.call(name, arguments.clone());
+        assert_eq!(
+            reply["error"]["code"],
+            json!(-32602),
+            "{name} {arguments} was not refused as a missing tool: {reply}"
+        );
+        assert_eq!(
+            reply["error"]["message"],
+            json!("tool not found"),
+            "{name} {arguments}: {reply}"
+        );
+    }
+
+    /// The schema refused the arguments: rmcp answers with a tool result marked isError whose text
+    /// starts with the serde failure prefix, not with a JSON-RPC error and not with a tool outcome.
+    fn assert_schema_rejected(&mut self, name: &str, arguments: Value) {
+        let reply = self.call(name, arguments.clone());
+        assert!(
+            reply.get("error").is_none(),
+            "{name} {arguments} got a JSON-RPC error instead of a schema refusal: {reply}"
+        );
+        assert_eq!(
+            reply["result"]["isError"],
+            json!(true),
+            "{name} {arguments} was not refused: {reply}"
+        );
+        let text = reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            text.starts_with(SCHEMA_REFUSAL),
+            "{name} {arguments} refused for another reason: {reply}"
+        );
     }
 
     fn finish(mut self) -> (Option<i32>, Vec<u8>) {
@@ -298,10 +331,7 @@ fn without_automate_flag_hides_and_refuses_cnis_automation() {
             "{args:?} guide_cnis leaked cnis_automation: {guide_desc}"
         );
 
-        assert!(
-            wire.rejected("cnis_automation", json!({ "action": "status" })),
-            "{args:?} accepted cnis_automation without --automate-cnis"
-        );
+        wire.assert_tool_missing("cnis_automation", json!({ "action": "status" }));
         let (code, _) = wire.finish();
         assert_eq!(code, Some(0), "{args:?}");
     }
@@ -438,10 +468,7 @@ fn schema_rejects_unknown_fields_actions_and_choices() {
         json!({ "action": "download", "choice": "all" }),
     ];
     for args in invalid_inputs {
-        assert!(
-            wire.rejected("cnis_automation", args.clone()),
-            "accepted invalid input: {args}"
-        );
+        wire.assert_schema_rejected("cnis_automation", args);
     }
     let (code, _) = wire.finish();
     assert_eq!(code, Some(0));
