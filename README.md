@@ -4,7 +4,7 @@
 
 Servidor MCP local e não oficial para encontrar serviços do gov.br. O catálogo inclui CPF, certidão de regularidade fiscal, CNIS, Carteira de Trabalho Digital e Meu Imposto de Renda.
 
-> **Aviso.** Este projeto é não oficial e não tem vínculo com gov.br, INSS ou Governo Federal. Esta é a candidata **1.0.0-rc.2**: local e ainda não publicada. Ela está licenciada sob a [licença MIT](LICENSE).
+> **Aviso.** Este projeto é não oficial e não tem vínculo com gov.br, INSS ou Governo Federal. Esta é a candidata **1.0.0-rc.3**: local e ainda não publicada. Ela está licenciada sob a [licença MIT](LICENSE).
 
 ## Instalar o binário (Linux x86-64)
 
@@ -15,31 +15,31 @@ Requisitos:
 - Nenhum Rust ou Cargo é necessário para executar o binário.
 - Um cliente MCP que execute servidores por stdio.
 
-O canal planejado é a página de releases do repositório `p4cs-974/govbr-mcp`, com a tag `v1.0.0-rc.2` marcada como pré-lançamento. Os links abaixo seguem esse plano:
+O canal planejado é a página de releases do repositório `p4cs-974/govbr-mcp`, com a tag `v1.0.0-rc.3` marcada como pré-lançamento. Os links abaixo seguem esse plano:
 
 ```sh
-curl -fLO https://github.com/p4cs-974/govbr-mcp/releases/download/v1.0.0-rc.2/govbr-mcp-1.0.0-rc.2-x86_64-unknown-linux-gnu.tar.gz
-curl -fLO https://github.com/p4cs-974/govbr-mcp/releases/download/v1.0.0-rc.2/govbr-mcp-1.0.0-rc.2-x86_64-unknown-linux-gnu.tar.gz.sha256
+curl -fLO https://github.com/p4cs-974/govbr-mcp/releases/download/v1.0.0-rc.3/govbr-mcp-1.0.0-rc.3-x86_64-unknown-linux-gnu.tar.gz
+curl -fLO https://github.com/p4cs-974/govbr-mcp/releases/download/v1.0.0-rc.3/govbr-mcp-1.0.0-rc.3-x86_64-unknown-linux-gnu.tar.gz.sha256
 ```
 
 Até o mantenedor publicar essa release, os links não existem e devolvem erro 404. Nesse caso, o mantenedor entrega os dois arquivos. Baixe-os para a mesma pasta. Se eles vierem dentro de um `.zip` (por exemplo, um artefato do CI), extraia o `.zip` antes:
 
-- `govbr-mcp-1.0.0-rc.2-x86_64-unknown-linux-gnu.tar.gz`
-- `govbr-mcp-1.0.0-rc.2-x86_64-unknown-linux-gnu.tar.gz.sha256`
+- `govbr-mcp-1.0.0-rc.3-x86_64-unknown-linux-gnu.tar.gz`
+- `govbr-mcp-1.0.0-rc.3-x86_64-unknown-linux-gnu.tar.gz.sha256`
 
 Confira a integridade antes de usar. Na pasta em que estão os dois arquivos:
 
 ```sh
-sha256sum -c govbr-mcp-1.0.0-rc.2-x86_64-unknown-linux-gnu.tar.gz.sha256
+sha256sum -c govbr-mcp-1.0.0-rc.3-x86_64-unknown-linux-gnu.tar.gz.sha256
 ```
 
 A saída deve terminar com `OK`. Se aparecer `FAILED` ou qualquer outra coisa, não instale.
 
-Extraia o pacote e copie o binário para `~/.local/opt/govbr-mcp/1.0.0-rc.2/`:
+Extraia o pacote e copie o binário para `~/.local/opt/govbr-mcp/1.0.0-rc.3/`:
 
 ```sh
-tar -xzf govbr-mcp-1.0.0-rc.2-x86_64-unknown-linux-gnu.tar.gz
-install -Dm755 govbr-mcp-1.0.0-rc.2-x86_64-unknown-linux-gnu/govbr-mcp ~/.local/opt/govbr-mcp/1.0.0-rc.2/govbr-mcp
+tar -xzf govbr-mcp-1.0.0-rc.3-x86_64-unknown-linux-gnu.tar.gz
+install -Dm755 govbr-mcp-1.0.0-rc.3-x86_64-unknown-linux-gnu/govbr-mcp ~/.local/opt/govbr-mcp/1.0.0-rc.3/govbr-mcp
 ```
 
 O pacote traz o binário `govbr-mcp`, `README.md`, `CHANGELOG.md`, `SECURITY.md`, `LICENSE` e `assets/icon.svg`, o ícone que aparece no topo deste README.
@@ -50,7 +50,7 @@ No cliente MCP, use o caminho absoluto do binário. `~` não é expandido em arq
 {
   "mcpServers": {
     "govbr": {
-      "command": "/home/voce/.local/opt/govbr-mcp/1.0.0-rc.2/govbr-mcp",
+      "command": "/home/voce/.local/opt/govbr-mcp/1.0.0-rc.3/govbr-mcp",
       "args": []
     }
   }
@@ -66,7 +66,7 @@ No OpenCode, o servidor fica em `mcp.servers` e `command` é uma lista:
     "servers": {
       "govbr": {
         "type": "local",
-        "command": ["/home/voce/.local/opt/govbr-mcp/1.0.0-rc.2/govbr-mcp"]
+        "command": ["/home/voce/.local/opt/govbr-mcp/1.0.0-rc.3/govbr-mcp"]
       }
     }
   }
@@ -123,7 +123,7 @@ No cliente MCP, use um destes `args`:
 - Com arquivo fixo: `"args": ["--cnis-pdf", "/home/voce/cnis.pdf"]`.
 - Com Browse e seletor: `"args": ["--browse", "--pick-cnis"]`.
 
-Ao receber `initialize`, o servidor responde com `serverInfo.name` igual a `govbr-mcp` e a versão do pacote (nesta release, `1.0.0-rc.2`).
+Ao receber `initialize`, o servidor responde com `serverInfo.name` igual a `govbr-mcp` e a versão do pacote (nesta release, `1.0.0-rc.3`).
 
 ## Remover
 
@@ -132,7 +132,7 @@ Ao receber `initialize`, o servidor responde com `serverInfo.name` igual a `govb
 3. Apague a pasta da versão instalada:
 
    ```sh
-   rm -r ~/.local/opt/govbr-mcp/1.0.0-rc.2
+   rm -r ~/.local/opt/govbr-mcp/1.0.0-rc.3
    ```
 
    Se essa era a última versão instalada, a pasta `~/.local/opt/govbr-mcp/` fica vazia. Ela pode ser apagada com `rmdir ~/.local/opt/govbr-mcp`, que só funciona com a pasta vazia.
@@ -143,7 +143,7 @@ Os passos acima também não apagam o registro de arquivos recentes do GTK. Veja
 
 ## Voltar à versão anterior
 
-A versão anterior empacotada é a 1.0.0-rc.1, também candidata local e não publicada. Use-a só se você tiver o `.tar.gz` e o `.sha256` dela guardados. Quem rodou uma versão compilada do código pode apontar `command` de volta para o caminho absoluto desse binário.
+A versão anterior empacotada é a 1.0.0-rc.2, também candidata local e não publicada. Use-a só se você tiver o `.tar.gz` e o `.sha256` dela guardados. Quem rodou uma versão compilada do código pode apontar `command` de volta para o caminho absoluto desse binário.
 
 Antes de trocar de versão, guarde o pacote `.tar.gz` e o `.sha256` de cada versão instalada, não só a pasta. Não apague a versão anterior até a nova funcionar.
 
@@ -254,7 +254,7 @@ Cada chamada é uma nova escolha. O servidor não guarda resultado entre chamada
       "servers": {
         "govbr": {
           "type": "local",
-          "command": ["/home/voce/.local/opt/govbr-mcp/1.0.0-rc.2/govbr-mcp", "--pick-cnis"],
+          "command": ["/home/voce/.local/opt/govbr-mcp/1.0.0-rc.3/govbr-mcp", "--pick-cnis"],
           "timeout": { "execution": 150000 }
         }
       }

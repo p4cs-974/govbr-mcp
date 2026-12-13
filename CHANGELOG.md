@@ -1,5 +1,23 @@
 # Changelog
 
+## [1.0.0-rc.3] - 2026-12-13
+
+> Candidato local, não publicado. Ainda não há tag, release publicada nem pacote público. Substitui a 1.0.0-rc.2.
+
+### Corrigido
+
+- Depois que o cliente cancela uma chamada de `cnis_summary` com `--pick-cnis` enquanto o PDF está sendo processado, inclusive quando expira o tempo limite do próprio cliente (como o `timeout.execution` do OpenCode), o `pdftotext` fechado não fica mais como processo zumbi com o servidor ocioso. Ele é recolhido em instantes. O limite de 20 s de processamento e os demais limites não mudaram.
+
+### Pendências antes da publicação
+
+- Aprovação do candidato por Pedro.
+- Instalação do binário por uma segunda pessoa, sem Rust, com a jornada em português e o cancelamento.
+- Conversas em linguagem natural no OpenCode.
+- Jornada autenticada de um titular no Meu INSS.
+- Primeira execução real do CI no GitHub.
+- Confirmação de que o relato privado de vulnerabilidades do GitHub está ativo.
+- Criação da tag e da release.
+
 ## [1.0.0-rc.2] - 2026-12-13
 
 > Candidato local, não publicado. Ainda não há tag, release publicada nem pacote público. Substitui a 1.0.0-rc.1.
