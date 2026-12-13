@@ -282,14 +282,20 @@ fn without_automate_flag_hides_and_refuses_cnis_automation() {
             "{args:?} instructions leaked cnis_automation: {instructions}"
         );
 
-        let names: Vec<String> = wire
-            .tools()
-            .into_iter()
+        let tools = wire.tools();
+        let names: Vec<String> = tools
+            .iter()
             .map(|t| t["name"].as_str().unwrap().to_string())
             .collect();
         assert!(
             !names.iter().any(|n| n == "cnis_automation"),
             "{args:?} listed cnis_automation: {names:?}"
+        );
+        let guide = tools.iter().find(|t| t["name"] == "guide_cnis").unwrap();
+        let guide_desc = guide["description"].as_str().unwrap();
+        assert!(
+            !guide_desc.contains("cnis_automation"),
+            "{args:?} guide_cnis leaked cnis_automation: {guide_desc}"
         );
 
         assert!(
@@ -333,19 +339,58 @@ fn with_automate_flag_exposes_tool_and_instructions_in_all_combos() {
             "{args:?} instructions missing cnis_automation: {instructions}"
         );
         assert!(
-            instructions.contains("choice_required"),
-            "{args:?} instructions missing choice_required guidance: {instructions}"
+            instructions.contains("Para o extrato CNIS, use cnis_automation primeiro"),
+            "{args:?} instructions did not route to cnis_automation first: {instructions}"
         );
+        assert!(
+            !instructions.contains("Para o extrato CNIS, use guide_cnis"),
+            "{args:?} instructions still routed CNIS to guide_cnis first: {instructions}"
+        );
+        for required in [
+            "action start",
+            "action resume",
+            "choice_required",
+            "vinculos_contribuicoes_remuneracoes",
+            "salary_confirmed=true",
+            "action download",
+            "action stop",
+            "guide_cnis",
+        ] {
+            assert!(
+                instructions.contains(required),
+                "{args:?} instructions missing {required:?}: {instructions}"
+            );
+        }
 
         let tools = wire.tools();
         let mut names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         names.sort();
         assert_eq!(names, expected, "{args:?}");
 
+        let guide_tool = tools.iter().find(|t| t["name"] == "guide_cnis").unwrap();
+        let guide_desc = guide_tool["description"].as_str().unwrap();
+        assert!(
+            guide_desc.contains("Prefira cnis_automation"),
+            "{args:?} guide_cnis description does not prefer cnis_automation: {guide_desc}"
+        );
+
         let auto_tool = tools
             .iter()
             .find(|t| t["name"] == "cnis_automation")
             .unwrap();
+        let auto_desc = auto_tool["description"].as_str().unwrap();
+        assert!(
+            !auto_desc.contains("Automação opcional"),
+            "{args:?} cnis_automation description still says optional: {auto_desc}"
+        );
+        assert!(
+            auto_desc.contains("action stop"),
+            "{args:?} cnis_automation description missing action stop: {auto_desc}"
+        );
+        assert!(
+            auto_desc.contains("180 s"),
+            "{args:?} cnis_automation description missing 180 s timeout: {auto_desc}"
+        );
         assert_eq!(
             auto_tool["inputSchema"]["additionalProperties"],
             json!(false)

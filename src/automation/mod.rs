@@ -366,26 +366,26 @@ impl<D: Driver> Engine<D> {
         };
 
         let allowed = self.destinations.allowed_origins();
-
-        *slot = Some(Session {
+        let mut session = Session {
             driver,
             authenticated_seen: false,
             screen: Screen::None,
             download: DownloadState::None,
-            last_status: Status::Failed,
-        });
+            last_status: Status::NotStarted,
+        };
 
-        let open_res = slot
-            .as_mut()
-            .expect("session just stored")
+        let open_res = session
             .driver
             .open(&self.destinations.entry_url, &allowed)
             .await;
 
         match open_res {
-            Ok(()) => self.run_resume(slot, true).await,
+            Ok(()) => {
+                *slot = Some(session);
+                self.run_resume(slot, true).await
+            }
             Err(DriveError::Unavailable) => {
-                *slot = None;
+                drop(session);
                 result(
                     Status::BrowserUnavailable,
                     Screen::None,
@@ -394,16 +394,21 @@ impl<D: Driver> Engine<D> {
                 )
             }
             Err(DriveError::TabLost) => {
-                *slot = None;
+                drop(session);
                 result(Status::TabLost, Screen::None, DownloadState::None, false)
             }
             Err(DriveError::Timeout) => {
-                let session = slot.as_mut().expect("session kept on timeout");
-                finish_session(session, Status::TimedOut, false)
+                *slot = Some(session);
+                finish_session(
+                    slot.as_mut().expect("session stored on timeout"),
+                    Status::TimedOut,
+                    false,
+                )
             }
             Err(DriveError::Protocol) => {
-                let session = slot.as_mut().expect("session kept on protocol error");
-                finish_session(session, Status::Failed, false)
+                let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, session.driver.close()).await;
+                drop(session);
+                result(Status::Failed, Screen::None, DownloadState::None, false)
             }
         }
     }
@@ -413,6 +418,17 @@ impl<D: Driver> Engine<D> {
         slot: &mut Option<Session<D>>,
         initial_acted: bool,
     ) -> AutomationResult {
+        {
+            let session = slot.as_ref().expect("session exists during resume");
+            if session.download != DownloadState::None {
+                return result(
+                    Status::DownloadAlreadyRequested,
+                    session.screen,
+                    session.download,
+                    false,
+                );
+            }
+        }
         let mut acted = initial_acted;
         let mut searched_this_call = false;
 
@@ -437,7 +453,10 @@ impl<D: Driver> Engine<D> {
             let next_script = match classify_portal_for_resume(session, c, &mut searched_this_call)
             {
                 ResumeStep::Stop(status) => return finish_session(session, status, acted),
-                ResumeStep::Run(script) => script,
+                ResumeStep::Run(script) => {
+                    session.last_status = Status::ChoiceNotReady;
+                    script
+                }
             };
 
             let click_res = slot
@@ -554,6 +573,7 @@ impl<D: Driver> Engine<D> {
             ClickOutcome::WrongOrigin => {
                 let session = slot.as_mut().expect("session exists");
                 session.download = DownloadState::None;
+                session.last_status = Status::ChoiceNotReady;
                 let obs_res = session.driver.run(&Script::Observe).await;
                 let obs = match parse_observe_output(slot, obs_res, false) {
                     Ok(obs) => obs,

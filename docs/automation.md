@@ -2,7 +2,7 @@
 
 Este documento descreve a automação opcional da jornada do CNIS no Meu INSS pela ferramenta `cnis_automation`.
 
-> **Aviso.** O `govbr-mcp` é não oficial e não tem vínculo com gov.br, INSS ou Governo Federal. Você continua responsável pelo login, pelas autorizações e pela conferência do documento baixado.
+> **Aviso.** O `govbr-mcp` é não oficial e não tem vínculo nem autorização expressa de gov.br, INSS, Serpro ou Receita Federal. A automação abaixo foi verificada **apenas contra um portal sintético local** (com Anomaly Browse 0.4.0) e **ainda não foi testada no Meu INSS / gov.br em produção**. Você continua responsável pelo login humano em janela visível, pelas autorizações e pela conferência do documento baixado.
 
 ## O que é e como ativar
 
@@ -28,9 +28,9 @@ Por padrão, a automação fica desligada e `cnis_automation` não aparece em `t
 Regras da flag e dependências:
 
 - `--automate-cnis` é independente de `--browse`, `--cnis-pdf` e `--pick-cnis`. Qualquer combinação é válida. Repetir `--automate-cnis` gera erro de uso no `stderr` e encerra com código 2.
-- O guia passo a passo (`guide_cnis`) e o seletor local de PDF (`cnis_summary` com `--pick-cnis` ou `--cnis-pdf`) continuam separados e funcionando sem alteração.
+- O guia passo a passo (`guide_cnis`) e o seletor local de PDF (`cnis_summary` com `--pick-cnis` ou `--cnis-pdf`) continuam separados e funcionando sem alteração. Quando `--automate-cnis` está ativo, `cnis_automation` é o caminho principal do CNIS e `guide_cnis` permanece disponível como fallback manual.
 - Pré-requisito: o `browse` (Anomaly Browse) precisa estar instalado no `PATH` do cliente MCP e conectado ao navegador.
-- Tempo limite do cliente: configure o timeout das chamadas MCP para pelo menos **120 s**. Uma chamada inteira tem limite interno abaixo de ~100 s no pior caso, e uma retomada comum com `resume` costuma levar menos de 10 s.
+- Tempo limite do cliente: configure o timeout das chamadas MCP para **pelo menos 180 s** (cobrindo o pior caso de 6 passos em `resume` somado ao lançamento/abertura do navegador). Em chamadas comuns, uma retomada costuma levar menos de 10 s.
 
 ## Fluxo da ferramenta `cnis_automation`
 
@@ -44,9 +44,9 @@ A resposta tem sempre cinco campos: `status`, `screen`, `download`, `acted` (boo
 
 ### Passo a passo da jornada
 
-1. **`start`**: se não houver sessão ativa, inicia o processo filho do `browse mcp`, abre `https://meu.inss.gov.br/` em uma janela isolada do `govbr-mcp` e inicia a observação. Se já existir sessão ativa, comporta-se como `resume` e não abre uma segunda aba.
-2. **Entrada manual no gov.br (`sign_in_required`)**: quando a aba cai na tela de login (`sso.acesso.gov.br` ou botão de entrada do portal), a automação para e devolve `sign_in_required`. Você digita senha, código de segundo fator (2FA), captcha e consentimento diretamente na janela aberta. Nenhum script lê ou toca nas telas de login do gov.br.
-3. **`resume`**: depois que você conclui o login, o agente chama `resume`. A automação navega pelo portal (pelo atalho **Extrato de Contribuições (CNIS)** ou buscando `CNIS` no campo **Do que você precisa?**, seguido de **Baixar Documento**) até alcançar a tela com as três opções de extrato.
+1. **`start`**: se não houver sessão ativa, inicia o processo filho do `browse mcp`, abre `https://meu.inss.gov.br/` em uma janela visível e isolada do `govbr-mcp` e inicia a observação. Se já existir sessão ativa, comporta-se como `resume` e não abre uma segunda aba. A operação ocorre **somente com o usuário presente em navegador visível** (nunca headless ou desassistida).
+2. **Entrada manual no gov.br (`sign_in_required`)**: quando a aba cai na tela de login (`sso.acesso.gov.br` ou botão de entrada do portal), a automação para e devolve `sign_in_required`. Somente você (humano) digita senha, código de segundo fator (2FA), resolve captcha/hCaptcha e confirma consentimento diretamente na janela visível controlada por você. Nenhum script lê, toca ou contorna telas de login ou captchas.
+3. **`resume`**: depois que você conclui o login, o agente chama `resume`. A automação navega pelo portal (pelo atalho **Extrato de Contribuições (CNIS)** ou buscando `CNIS` no campo **Do que você precisa?**, seguido de **Baixar Documento**) até alcançar a tela com as três opções de extrato. Como os testes até aqui ocorreram apenas em portal sintético local, rótulos ou fluxos do portal real podem divergir e acionar parada segura (`unrecognized_screen` ou `ambiguous_control`).
 4. **Escolha do extrato (`choice_required`)**: quando as três opções estão visíveis e únicas na tela, a automação devolve `choice_required`. O agente deve perguntar a você qual opção baixar e nunca escolher por conta própria:
    - `vinculos_contribuicoes`: "Vínculos e contribuições".
    - `vinculos_contribuicoes_remuneracoes`: "Vínculos, contribuições e remunerações" (inclui valores de salário).
@@ -64,6 +64,16 @@ Para consultar o último estado conhecido da sessão sem acessar o navegador (`a
 - **Sem armazenamento de credenciais.** O servidor não lê senhas, não salva cookies em disco, não acessa chaveiros do sistema e não toca no DOM das telas de login.
 - **Zero vazamento de conteúdo da página.** As respostas devolvem apenas os enums de estado (`status`, `screen`, `download`), `acted` e uma mensagem estática em português. Texto da página, DOM, URLs, títulos e logs do navegador nunca são devolvidos ao cliente nem gravados em `stderr`.
 - **Parada imediata diante de incerteza.** Se um botão ou opção aparecer duplicado ou mudar durante a verificação (`ambiguous_control`), se a página não bater com nenhuma tela conhecida ou atingir o limite de 6 iterações por chamada (`unrecognized_screen`), se a sessão expirar (`session_expired`) ou se a aba sumir (`tab_lost`), a automação para sem repetir cliques nem tentar adivinhar a próxima tela.
+
+## Limites institucionais e termos de uso
+
+Esta seção registra o enquadramento verificado em fontes públicas oficiais (sem constituir parecer jurídico):
+
+- **Sem autorização expressa de órgãos públicos.** Não há autorização expressa nem endosso de gov.br, INSS, Serpro ou Receita Federal para este projeto.
+- **Ausência de proibição não equivale a permissão.** A política de privacidade do Meu INSS e os termos atuais do portal `www.gov.br/pt-br/termos-de-uso` não trazem cláusula explícita contra robôs, mas isso não significa permissão expressa. Os termos legados de aplicativo em `p2.appgovbr.estaleiro.serpro.gov.br/api/legal` (19/09/2021) exigem permissão expressa por escrito, e os termos da Conta gov.br (`cadastro.acesso.gov.br/termo-de-uso`) ainda não puderam ser lidos por serem SPA em JavaScript.
+- **Serviços da Receita Federal (`cpf`, `fiscal`, `ir`) NÃO são automatizados.** O Termo de Uso da Receita Federal (§7.2.2–§7.2.4) veda ferramentas automáticas de coleta de dados sem autorização expressa, proíbe contornar autenticação ou procurações digitais e veda incorporação em WebView ou iframe; a IN RFB nº 2.320/2026 prevê bloqueio/sanções para sistemas automatizados não autorizados; além disso, consultas de CPF e certidão usam hCaptcha. Esses serviços ficam restritos a descoberta e link oficial.
+- **Somente uso assistido em navegador visível.** Login humano, 2FA, captcha/hCaptcha e consentimento ficam exclusivamente com o usuário na própria janela visível. Operação desassistida (headless/background), polling ou monitoramento periódico, execução em lote, contorno de captcha e armazenamento ou repasse de credenciais, cookies ou tokens estão estritamente fora de escopo.
+- **Validação apenas sintética até o momento.** Todo o fluxo de `cnis_automation` foi verificado apenas contra um portal sintético local (`e2e-portal` com Anomaly Browse 0.4.0) e aguarda verificação em produção por um titular no Meu INSS.
 
 ## Download observado vs. não verificado
 

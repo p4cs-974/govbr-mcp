@@ -128,8 +128,9 @@ const ORIGIN_FN: &str = r#"function classifyOrigin() {
   const scheme = m[1].toLowerCase();
   if (scheme !== 'http' && scheme !== 'https') return 'other';
   let hostport = m[2];
-  const at = hostport.lastIndexOf('@');
-  if (at >= 0) hostport = hostport.slice(at + 1);
+  if (!hostport || hostport.includes('@') || hostport.includes('\\') || !/^[a-z0-9.-]+(:[0-9]+)?$/i.test(hostport)) {
+    return 'other';
+  }
   hostport = hostport.toLowerCase();
   if (scheme === 'http' && hostport.endsWith(':80')) hostport = hostport.slice(0, -3);
   if (scheme === 'https' && hostport.endsWith(':443')) hostport = hostport.slice(0, -4);
@@ -233,7 +234,8 @@ while (true) {
   sawPortal = true;
   let counts = empty;
   try {
-    counts = await page.evaluate(() => {
+    counts = await page.evaluate((portalOrigin) => {
+      if (window.location.origin !== portalOrigin) return null;
 "#;
 
 const OBSERVE_TAIL: &str = r#"      const cap = (arr) => Math.min(99, arr.length);
@@ -246,7 +248,7 @@ const OBSERVE_TAIL: &str = r#"      const cap = (arr) => Math.min(99, arr.length
         vcr: cap(findTextTargets('vcr')),
         ano: cap(findTextTargets('ano'))
       };
-    });
+    }, PORTAL);
   } catch (err) {
     const afterOrigin = classifyOrigin();
     if (afterOrigin !== 'portal') {
@@ -255,6 +257,10 @@ const OBSERVE_TAIL: &str = r#"      const cap = (arr) => Math.min(99, arr.length
     if (Date.now() >= deadline) throw err;
     await new Promise(r => setTimeout(r, 250));
     continue;
+  }
+  if (!counts || classifyOrigin() !== 'portal') {
+    const curOrigin = classifyOrigin();
+    return "GOVBR:" + JSON.stringify({ o: curOrigin === 'portal' ? 'other' : curOrigin });
   }
   const any = counts.entrar > 0 || counts.shortcut > 0 || counts.search > 0 || counts.baixar > 0 || counts.vc > 0 || counts.vcr > 0 || counts.ano > 0;
   if (any || Date.now() >= deadline) {
@@ -268,7 +274,10 @@ const CLICK_HEAD: &str = r#"if (classifyOrigin() !== 'portal') {
 }
 const scriptStart = Date.now();
 const token = Math.random().toString(36).slice(2) + Date.now().toString(36);
-const prep = await page.evaluate(({ targetKey, tok }) => {
+const prep = await page.evaluate(({ targetKey, tok, portalOrigin }) => {
+  if (window.location.origin !== portalOrigin) {
+    return { ok: false, originMismatch: true };
+  }
 "#;
 
 const CLICK_TAIL: &str = r#"  const targets = findTextTargets(targetKey);
@@ -277,17 +286,21 @@ const CLICK_TAIL: &str = r#"  const targets = findTextTargets(targetKey);
   }
   targets[0].setAttribute('data-govbr-mcp-target', tok);
   return { ok: true };
-}, { targetKey: TARGET_KEY, tok: token });
+}, { targetKey: TARGET_KEY, tok: token, portalOrigin: PORTAL });
+if (prep.originMismatch || classifyOrigin() !== 'portal') {
+  return "GOVBR:" + JSON.stringify({ k: "origin" });
+}
 if (!prep.ok) {
   return "GOVBR:" + JSON.stringify({ k: "not_unique", n: prep.n });
 }
 await page.locator('[data-govbr-mcp-target="' + token + '"]').click();
 if (classifyOrigin() === 'portal') {
   try {
-    await page.evaluate((tok) => {
+    await page.evaluate(({ tok, portalOrigin }) => {
+      if (window.location.origin !== portalOrigin) return;
       const el = document.querySelector('[data-govbr-mcp-target="' + tok + '"]');
       if (el) el.removeAttribute('data-govbr-mcp-target');
-    }, token);
+    }, { tok: token, portalOrigin: PORTAL });
   } catch {}
 }
 const settleMs = Math.max(0, Math.min(1500, scriptStart + 10500 - Date.now()));
@@ -301,7 +314,10 @@ const SEARCH_HEAD: &str = r#"if (classifyOrigin() !== 'portal') {
 }
 const scriptStart = Date.now();
 const token = Math.random().toString(36).slice(2) + Date.now().toString(36);
-const prep = await page.evaluate((tok) => {
+const prep = await page.evaluate(({ tok, portalOrigin }) => {
+  if (window.location.origin !== portalOrigin) {
+    return { ok: false, originMismatch: true };
+  }
 "#;
 
 const SEARCH_TAIL: &str = r#"  const targets = findSearchTargets();
@@ -310,19 +326,26 @@ const SEARCH_TAIL: &str = r#"  const targets = findSearchTargets();
   }
   targets[0].setAttribute('data-govbr-mcp-target', tok);
   return { ok: true };
-}, token);
+}, { tok: token, portalOrigin: PORTAL });
+if (prep.originMismatch || classifyOrigin() !== 'portal') {
+  return "GOVBR:" + JSON.stringify({ k: "origin" });
+}
 if (!prep.ok) {
   return "GOVBR:" + JSON.stringify({ k: "not_unique", n: prep.n });
 }
 const loc = page.locator('[data-govbr-mcp-target="' + token + '"]');
 await loc.fill("CNIS");
+if (classifyOrigin() !== 'portal') {
+  return "GOVBR:" + JSON.stringify({ k: "origin" });
+}
 await loc.press("Enter");
 if (classifyOrigin() === 'portal') {
   try {
-    await page.evaluate((tok) => {
+    await page.evaluate(({ tok, portalOrigin }) => {
+      if (window.location.origin !== portalOrigin) return;
       const el = document.querySelector('[data-govbr-mcp-target="' + tok + '"]');
       if (el) el.removeAttribute('data-govbr-mcp-target');
-    }, token);
+    }, { tok: token, portalOrigin: PORTAL });
   } catch {}
 }
 const settleMs = Math.max(0, Math.min(1500, scriptStart + 10500 - Date.now()));
@@ -336,7 +359,10 @@ const CLICK_CHOICE_HEAD: &str = r#"if (classifyOrigin() !== 'portal') {
 }
 const scriptStart = Date.now();
 const token = Math.random().toString(36).slice(2) + Date.now().toString(36);
-const prep = await page.evaluate(({ choiceKey, tok }) => {
+const prep = await page.evaluate(({ choiceKey, tok, portalOrigin }) => {
+  if (window.location.origin !== portalOrigin) {
+    return { ok: false, originMismatch: true };
+  }
 "#;
 
 const CLICK_CHOICE_TAIL: &str = r#"  const found = {
@@ -443,7 +469,10 @@ const CLICK_CHOICE_TAIL: &str = r#"  const found = {
     } catch {}
   };
   return { ok: true };
-}, { choiceKey: CHOICE_KEY, tok: token });
+}, { choiceKey: CHOICE_KEY, tok: token, portalOrigin: PORTAL });
+if (prep.originMismatch || classifyOrigin() !== 'portal') {
+  return "GOVBR:" + JSON.stringify({ k: "origin" });
+}
 if (!prep.ok) {
   return "GOVBR:" + JSON.stringify({ k: "not_unique", n: prep.n });
 }
@@ -453,6 +482,9 @@ function hasDownloadResponse(stopRes) {
     ? stopRes
     : (stopRes && Array.isArray(stopRes.exchanges) ? stopRes.exchanges : []);
   for (const ex of exchanges) {
+    if (typeof ex?.response?.status === 'number' && (ex.response.status < 200 || ex.response.status >= 300)) {
+      continue;
+    }
     const headers = ex && ex.response && ex.response.headers;
     if (!headers) continue;
     if (Array.isArray(headers)) {
@@ -489,7 +521,10 @@ const watchDeadline = Math.min(clickStart + 6000, scriptStart + 12500);
 while (true) {
   if (classifyOrigin() === 'portal') {
     try {
-      if (await page.evaluate(() => Boolean(window.__govbrMcpDl))) {
+      if (await page.evaluate((portalOrigin) => {
+        if (window.location.origin !== portalOrigin) return false;
+        return Boolean(window.__govbrMcpDl);
+      }, PORTAL)) {
         observed = true;
         break;
       }
@@ -510,7 +545,10 @@ if (netStarted) {
 
 if (!observed && classifyOrigin() === 'portal') {
   try {
-    if (await page.evaluate(() => Boolean(window.__govbrMcpDl))) {
+    if (await page.evaluate((portalOrigin) => {
+      if (window.location.origin !== portalOrigin) return false;
+      return Boolean(window.__govbrMcpDl);
+    }, PORTAL)) {
       observed = true;
     }
   } catch {}
@@ -518,7 +556,8 @@ if (!observed && classifyOrigin() === 'portal') {
 
 if (classifyOrigin() === 'portal') {
   try {
-    await page.evaluate((tok) => {
+    await page.evaluate(({ tok, portalOrigin }) => {
+      if (window.location.origin !== portalOrigin) return;
       const el = document.querySelector('[data-govbr-mcp-target="' + tok + '"]');
       if (el) el.removeAttribute('data-govbr-mcp-target');
       if (typeof window.__govbrMcpRestore === 'function') {
@@ -526,7 +565,7 @@ if (classifyOrigin() === 'portal') {
       }
       delete window.__govbrMcpRestore;
       delete window.__govbrMcpDl;
-    }, token);
+    }, { tok: token, portalOrigin: PORTAL });
   } catch {}
 }
 return "GOVBR:" + JSON.stringify({ k: "clicked", d: Boolean(observed) });"#;
@@ -696,6 +735,51 @@ mod tests {
             assert!(code.contains("return \"GOVBR:\" + JSON.stringify("));
             assert!(code.contains("classifyOrigin()"));
         }
+    }
+
+    #[test]
+    fn generated_scripts_include_origin_hardening_and_toctou_guards() {
+        assert!(!ORIGIN_FN.contains("URL"));
+        assert!(ORIGIN_FN.contains("hostport.includes('@')"));
+        assert!(ORIGIN_FN.contains("hostport.includes('\\\\')"));
+        assert!(ORIGIN_FN.contains("/^[a-z0-9.-]+(:[0-9]+)?$/i"));
+
+        let d = destinations();
+
+        let observe = Script::Observe.code(&d);
+        assert!(observe.contains("page.evaluate((portalOrigin) => {"));
+        assert!(observe.contains("if (window.location.origin !== portalOrigin) return null;"));
+        assert!(observe.contains("}, PORTAL);"));
+        assert!(observe.contains("if (!counts || classifyOrigin() !== 'portal')"));
+        assert!(observe.contains("curOrigin === 'portal' ? 'other' : curOrigin"));
+
+        for s in [
+            Script::Click(Target::Shortcut),
+            Script::Click(Target::Baixar),
+            Script::SearchCnis,
+            Script::ClickChoice(Choice::VinculosContribuicoes),
+        ] {
+            let code = s.code(&d);
+            assert!(code.contains("if (window.location.origin !== portalOrigin) {\n    return { ok: false, originMismatch: true };\n  }"));
+            assert!(code.contains("portalOrigin: PORTAL"));
+            assert!(code.contains("if (prep.originMismatch || classifyOrigin() !== 'portal') {\n  return \"GOVBR:\" + JSON.stringify({ k: \"origin\" });\n}"));
+        }
+
+        let search = Script::SearchCnis.code(&d);
+        let fill_pos = search.find("await loc.fill(\"CNIS\");").unwrap();
+        let enter_pos = search.find("await loc.press(\"Enter\");").unwrap();
+        let between = &search[fill_pos..enter_pos];
+        assert!(between.contains("if (classifyOrigin() !== 'portal') {\n  return \"GOVBR:\" + JSON.stringify({ k: \"origin\" });\n}"));
+
+        let choice = Script::ClickChoice(Choice::VinculosContribuicoes).code(&d);
+        let origin_guard_pos = choice
+            .find("if (prep.originMismatch || classifyOrigin() !== 'portal')")
+            .unwrap();
+        let net_start_pos = choice.find("await network.start(").unwrap();
+        let click_pos = choice.find("await page.locator(").unwrap();
+        assert!(origin_guard_pos < net_start_pos);
+        assert!(net_start_pos < click_pos);
+        assert!(choice.contains("ex?.response?.status === 'number' && (ex.response.status < 200 || ex.response.status >= 300)"));
     }
 
     #[test]

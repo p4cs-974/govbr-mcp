@@ -4,44 +4,62 @@
 
 Servidor MCP local e não oficial para encontrar serviços do gov.br. O catálogo inclui CPF, certidão de regularidade fiscal, CNIS, Carteira de Trabalho Digital e Meu Imposto de Renda.
 
-> **Aviso.** Este projeto é não oficial e não tem vínculo com gov.br, INSS ou Governo Federal. Esta é a candidata **1.0.0-rc.3**: local e ainda não publicada. Ela está licenciada sob a [licença MIT](LICENSE).
+> **Aviso.** Este projeto é não oficial, não tem vínculo nem autorização expressa de gov.br, INSS, Serpro ou Receita Federal. Esta é a candidata **1.0.0-rc.4**: local e ainda não publicada. Ela está licenciada sob a [licença MIT](LICENSE).
 
 ## Início rápido
 
-Este caminho é para colaboradores privados. Na **1.0.0-rc.3**, o mantenedor entrega três arquivos na mesma pasta: o `.tar.gz`, o `.sha256` e o `install.sh`. Pacotes futuros gerados a partir deste ramo também trazem `scripts/install.sh` dentro do `.tar.gz`, com permissão 0644, executado com `bash scripts/install.sh`.
+Este caminho é para colaboradores privados em Linux x86-64 (glibc 2.39 ou mais recente, sem Rust e sem sudo). Na **1.0.0-rc.4**, o `.tar.gz` já traz `scripts/install.sh` (`0644`) e `docs/automation.md` (`0644`) dentro do pacote; o mantenedor também pode entregar `install.sh` na mesma pasta que o `.tar.gz` e o `.sha256`.
 
-Na pasta desses arquivos, rode:
+Se `install.sh` estiver na mesma pasta dos arquivos do pacote, rode:
 
 ```sh
-bash install.sh install govbr-mcp-1.0.0-rc.3-x86_64-unknown-linux-gnu.tar.gz
+bash install.sh install govbr-mcp-1.0.0-rc.4-x86_64-unknown-linux-gnu.tar.gz
 ```
 
-Por padrão, o comando procura o checksum em `<arquivo.tar.gz>.sha256` na mesma pasta. Use `--sha256 <arquivo.sha256>` para indicar outro arquivo e `--replace` para substituir uma versão já instalada com binário diferente. O instalador confere o checksum, testa o binário via `initialize` e instala em `~/.local/opt/govbr-mcp`, sem Rust e sem sudo. Ele nunca edita a configuração de um cliente. É preciso Linux x86-64 com glibc 2.39 ou mais recente.
+Ou extraia o pacote e use o `scripts/install.sh` incluído nele:
 
-A configuração do cliente é um passo separado, opt-in:
+```sh
+tar -xzf govbr-mcp-1.0.0-rc.4-x86_64-unknown-linux-gnu.tar.gz
+bash govbr-mcp-1.0.0-rc.4-x86_64-unknown-linux-gnu/scripts/install.sh install govbr-mcp-1.0.0-rc.4-x86_64-unknown-linux-gnu.tar.gz
+```
+
+Por padrão, o comando procura `<arquivo.tar.gz>.sha256` na mesma pasta (use `--sha256 <arquivo.sha256>` para indicar outro arquivo e `--replace` para trocar um binário diferente na mesma versão). O instalador confere o checksum, testa `initialize` e instala em `~/.local/opt/govbr-mcp` sem alterar configurações de clientes.
+
+A configuração do cliente é separada e opt-in. Escolha o modo desejado:
+
+- **Modo guiado (padrão, sem navegador externo):**
 
 ```sh
 bash install.sh client claude    # Claude Code
 bash install.sh client codex     # Codex
-bash install.sh client print     # outro cliente stdio: imprime o JSON e não grava nada
 ```
 
-As opções do comando `client` são:
+- **Com automação opt-in do CNIS** (exige `browse` no `PATH` conectado via `browse status`, navegador visível e login humano; testada **apenas em portal sintético local** — veja [docs/automation.md](docs/automation.md)):
 
-- `--browse`: ativa a abertura de fichas no [Browse](#browse-da-anomaly-opcional).
-- `--pick-cnis`: ativa o [seletor local de PDF](#conferência-local-do-pdf).
-- `--automate-cnis`: reservado para a automação planejada; o instalador recusa essa opção na RC3 sem gravar nada.
-- `--name <nome>`: define o nome da entrada no cliente. O padrão é `govbr`.
-- `--replace`: substitui uma entrada já existente com esse nome.
-- `--dry-run`: imprime os comandos sem executá-los.
+```sh
+bash install.sh client claude --automate-cnis
+bash install.sh client codex --automate-cnis
+```
 
-Depois, rode `bash install.sh doctor`. Ele confere arquitetura, glibc, binário e dependências opcionais sem alterar nada. Reinicie o cliente e confirme que aparecem `search_services`, `open_service` e `guide_cnis`.
+- **Outro cliente stdio** (imprime o JSON sem gravar nada; aceita `--browse`, `--pick-cnis` e `--automate-cnis`):
+
+```sh
+bash install.sh client print
+```
+
+Opções do comando `client`: `--browse` (abre fichas no [Browse](#browse-da-anomaly-opcional)), `--pick-cnis` (ativa o [seletor local de PDF](#conferência-local-do-pdf)), `--automate-cnis` (habilita `cnis_automation`; só é recusado em binários antigos que não anunciam a opção no `--help`), `--name <nome>` (padrão `govbr`), `--replace` e `--dry-run`. Para `--automate-cnis`, configure o tempo limite de ferramenta do cliente para **pelo menos 180 s** (ou **150 s** se usar apenas `--pick-cnis`; use **180 s** ao combinar os dois).
+
+Depois, rode `bash install.sh doctor` para conferir `arquitetura`, `glibc`, `initialize`, `automação do navegador: disponível (--automate-cnis)`, `browse`, `zenity`, `pdftotext` e sessão gráfica sem alterar nada. Reinicie o cliente e confirme as ferramentas listadas conforme o modo:
+
+- Padrão: `search_services`, `open_service` e `guide_cnis`.
+- Com `--automate-cnis`: também `cnis_automation`.
+- Com `--pick-cnis` ou `--cnis-pdf`: também `cnis_summary`.
 
 ### O que esta versão faz hoje
 
-A RC3 é uma base guiada. O agente encontra o serviço, dá o link oficial e conduz as etapas do CNIS uma a uma. Você faz login, responde ao segundo fator e ao consentimento e clica na sua própria aba do navegador. Nada é automatizado no portal autenticado. Com `--browse`, o servidor só abre a página pública do serviço.
+Na **1.0.0-rc.4**, o modo padrão (sem flags) segue exclusivamente guiado: o agente encontra o serviço, entrega o link oficial e conduz o CNIS etapa por etapa enquanto você faz login, segundo fator, captcha/hCaptcha e consentimento na sua própria aba. Com `--browse`, `open_service` abre apenas a página pública do serviço.
 
-Planejado, mas fora da RC3: `--automate-cnis`, opcional, em que o agente dirige o navegador pelo Browse da Anomaly. Essa automação está em desenvolvimento no V1-07, e a documentação dela deve ficar em `docs/automation.md`. O instalador recusa `--automate-cnis` quando o binário instalado não suporta a opção, então a RC3 nunca recebe uma configuração inválida.
+Com a flag opt-in `--automate-cnis`, o servidor expõe `cnis_automation` (documentada em [docs/automation.md](docs/automation.md)), que conduz a jornada do CNIS em uma janela visível e isolada do Browse. O login humano, 2FA, captcha/hCaptcha e consentimento continuam exclusivamente com você na janela visível; operação desassistida, polling/monitoramento, execução em lote, contorno de captcha e armazenamento/repasse de credenciais, cookies ou tokens estão fora de escopo. A automação foi verificada **apenas contra um portal sintético local** (ainda não no Meu INSS em produção), não possui autorização expressa de nenhum órgão público (ausência de cláusula não equivale a permissão) e **não automatiza serviços da Receita Federal (`cpf`, `fiscal`, `ir`)**.
 
 ### Exemplo: vínculos sem salários
 
@@ -65,7 +83,7 @@ O resultado traz só o status, as páginas e a contagem de referências MM/AAAA.
 
 ### Browse da Anomaly (opcional)
 
-O Browse é instalado separadamente, pelo repositório [anomalyco/browse](https://github.com/anomalyco/browse). O comando `browse` precisa estar no PATH do cliente MCP. Você confere a conexão rodando `browse status`. O instalador só verifica a presença do comando (`command -v browse`); nunca executa o Browse nem o ativa sozinho. A abertura de fichas é opt-in: `bash install.sh client claude --browse` (ou `codex`).
+O Browse é instalado separadamente, pelo repositório [anomalyco/browse](https://github.com/anomalyco/browse). O comando `browse` precisa estar no PATH do cliente MCP. Você confere a conexão rodando `browse status`. O instalador só verifica a presença do comando (`command -v browse`); nunca executa o Browse nem o ativa sozinho. Tanto a abertura de fichas (`--browse`) quanto a automação opt-in do CNIS (`--automate-cnis`) exigem que o `browse` esteja conectado: `bash install.sh client claude --browse` ou `bash install.sh client claude --automate-cnis` (ou `codex`).
 
 ## Instalar o binário (Linux x86-64)
 
@@ -78,12 +96,12 @@ Este é o caminho manual, alternativa ao instalador. Requisitos:
 
 ### Instalação manual
 
-Os links abaixo apontam para a página de releases do repositório `p4cs-974/govbr-mcp`, com a tag `v1.0.0-rc.3` marcada como pré-lançamento. Essa release ainda não foi publicada, então os links devolvem erro 404. Por enquanto, o mantenedor entrega os dois arquivos diretamente. Baixe-os para a mesma pasta:
+Os links abaixo apontam para a página de releases do repositório `p4cs-974/govbr-mcp`, com a tag `v1.0.0-rc.4` marcada como pré-lançamento. Essa release ainda não foi publicada, então os links devolvem erro 404. Por enquanto, o mantenedor entrega os arquivos diretamente. Baixe-os para a mesma pasta:
 
 ```sh
-curl -fLO https://github.com/p4cs-974/govbr-mcp/releases/download/v1.0.0-rc.3/govbr-mcp-1.0.0-rc.3-x86_64-unknown-linux-gnu.tar.gz
-curl -fLO https://github.com/p4cs-974/govbr-mcp/releases/download/v1.0.0-rc.3/govbr-mcp-1.0.0-rc.3-x86_64-unknown-linux-gnu.tar.gz.sha256
-sha256sum -c govbr-mcp-1.0.0-rc.3-x86_64-unknown-linux-gnu.tar.gz.sha256
+curl -fLO https://github.com/p4cs-974/govbr-mcp/releases/download/v1.0.0-rc.4/govbr-mcp-1.0.0-rc.4-x86_64-unknown-linux-gnu.tar.gz
+curl -fLO https://github.com/p4cs-974/govbr-mcp/releases/download/v1.0.0-rc.4/govbr-mcp-1.0.0-rc.4-x86_64-unknown-linux-gnu.tar.gz.sha256
+sha256sum -c govbr-mcp-1.0.0-rc.4-x86_64-unknown-linux-gnu.tar.gz.sha256
 ```
 
 A saída deve terminar com `OK`. Se aparecer `FAILED` ou qualquer outra coisa, não instale.
@@ -91,9 +109,9 @@ A saída deve terminar com `OK`. Se aparecer `FAILED` ou qualquer outra coisa, n
 Extraia o pacote, instale o binário na pasta da versão e aponte `current` para ela:
 
 ```sh
-tar -xzf govbr-mcp-1.0.0-rc.3-x86_64-unknown-linux-gnu.tar.gz
-install -Dm755 govbr-mcp-1.0.0-rc.3-x86_64-unknown-linux-gnu/govbr-mcp ~/.local/opt/govbr-mcp/1.0.0-rc.3/govbr-mcp
-ln -sfn 1.0.0-rc.3 ~/.local/opt/govbr-mcp/current
+tar -xzf govbr-mcp-1.0.0-rc.4-x86_64-unknown-linux-gnu.tar.gz
+install -Dm755 govbr-mcp-1.0.0-rc.4-x86_64-unknown-linux-gnu/govbr-mcp ~/.local/opt/govbr-mcp/1.0.0-rc.4/govbr-mcp
+ln -sfn 1.0.0-rc.4 ~/.local/opt/govbr-mcp/current
 ```
 
 No cliente MCP, use o caminho absoluto `~/.local/opt/govbr-mcp/current/govbr-mcp`. `~` não é expandido em arquivos JSON de configuração, então escreva o caminho completo. Como o caminho passa por `current`, uma atualização troca só o link. Com o usuário `voce`, o exemplo fica assim:
@@ -125,11 +143,11 @@ No OpenCode, o servidor fica em `mcp.servers` e `command` é uma lista:
 }
 ```
 
-Com `--pick-cnis`, o cliente também precisa de um tempo limite maior. Veja [Tempo, privacidade e limites](#tempo-privacidade-e-limites).
+Com `--automate-cnis` (`>= 180 s`) ou `--pick-cnis` (`>= 150 s`, ou `180 s` quando combinado com `--automate-cnis`), o cliente precisa de um tempo limite maior. Veja [Tempo, privacidade e limites](#tempo-privacidade-e-limites).
 
 Em outros clientes, o formato da configuração muda. O que não muda é o caminho absoluto no campo do comando.
 
-Reinicie o cliente MCP. Depois confirme que aparecem `search_services`, `open_service` e `guide_cnis`. Com `--pick-cnis` ou `--cnis-pdf`, aparece também `cnis_summary`.
+Reinicie o cliente MCP. Depois confirme que aparecem `search_services`, `open_service` e `guide_cnis`. Com `--automate-cnis`, aparece também `cnis_automation`. Com `--pick-cnis` ou `--cnis-pdf`, aparece também `cnis_summary`.
 
 ### Instalação pelo GitHub (futura)
 
@@ -142,6 +160,7 @@ O servidor funciona sem nenhuma destas dependências. Busca, link e guia do CNIS
 | Recurso | O que instalar | Sem a dependência |
 |---|---|---|
 | Abrir a ficha no Browse (`--browse`) | `browse` no PATH do cliente | `open_service` devolve `opened: false` e o link oficial. O link também volta se o Browse não responder em 20 s. |
+| Automatizar navegação do CNIS (`--automate-cnis`) | `browse` (Anomaly Browse) no PATH do cliente e conectado (`browse status`) | `cnis_automation` devolve `browser_unavailable` (sem fallback automático; `guide_cnis` continua disponível). |
 | Escolher o PDF no seletor (`--pick-cnis`) | `zenity`, `pdftotext` (pacote poppler-utils) e um ambiente gráfico com `DISPLAY`, `WAYLAND_DISPLAY` ou `BROADWAY_DISPLAY` preenchido | Sem ambiente gráfico: `no_desktop`. Sem `zenity`: `picker_missing`. Os dois saem antes de qualquer diálogo. Sem `pdftotext`: o diálogo abre, e só depois da escolha vem `tool_missing`. Instale o poppler-utils antes. |
 | Conferir um PDF indicado ao iniciar (`--cnis-pdf`) | `pdftotext` (pacote poppler-utils) | `tool_missing`. O servidor inicia mesmo assim. |
 
@@ -152,14 +171,17 @@ O Browse é o [Browse da Anomaly](https://github.com/anomalyco/browse). Veja a i
 O processo aguarda mensagens MCP por stdio. No cliente MCP, substitua o caminho pelo caminho absoluto do binário.
 
 ```text
-govbr-mcp [--browse] [--cnis-pdf CAMINHO | --pick-cnis]
+govbr-mcp [--browse] [--automate-cnis] [--cnis-pdf CAMINHO | --pick-cnis]
 ```
 
+Rodar `govbr-mcp --help` ou `govbr-mcp -h` imprime a linha de uso e sai com código 0.
+
 - `--browse`: abre fichas públicas no Browse. Com essa opção, `open_service` abre a aba sem nova confirmação do servidor. A aba abre quando o agente chama a ferramenta. Veja abaixo.
+- `--automate-cnis`: habilita a ferramenta opt-in `cnis_automation` para conduzir o extrato CNIS em janela visível e isolada do Browse (login humano, testada apenas em portal sintético local). Veja [docs/automation.md](docs/automation.md).
 - `--cnis-pdf CAMINHO`: confere o PDF do CNIS que você indicou ao iniciar o servidor.
 - `--pick-cnis`: abre um seletor de arquivos local quando o agente pede a conferência.
 
-`--cnis-pdf` e `--pick-cnis` não podem ser usados juntos. Repetir uma opção também é erro, e `--pick-cnis` não aceita valor. Um valor de `--cnis-pdf` não pode começar com `--`; para um arquivo com esse nome, use `./` antes dele (por exemplo `./--nome.pdf`). Nesses casos o servidor escreve o uso no stderr, não escreve nada no stdout, não lê arquivo e não abre diálogo. Sai com código 2.
+`--automate-cnis` é independente de `--browse`, `--cnis-pdf` e `--pick-cnis` e pode ser combinada com qualquer uma delas. `--cnis-pdf` e `--pick-cnis` não podem ser usados juntos. Repetir qualquer opção (inclusive `--automate-cnis`) também é erro, e `--pick-cnis` não aceita valor. Um valor de `--cnis-pdf` não pode começar com `--`; para um arquivo com esse nome, use `./` antes dele (por exemplo `./--nome.pdf`). Nesses casos o servidor escreve o uso no stderr, não escreve nada no stdout, não lê arquivo e não abre diálogo. Sai com código 2.
 
 No cliente MCP, use um destes `args`:
 
@@ -174,18 +196,20 @@ No cliente MCP, use um destes `args`:
 }
 ```
 
-- Sem conferência de PDF: `"args": []`.
+- Modo guiado (sem conferência de PDF): `"args": []`.
+- Com automação opt-in do CNIS: `"args": ["--automate-cnis"]`.
 - Com seletor: `"args": ["--pick-cnis"]`.
+- Com automação e seletor: `"args": ["--automate-cnis", "--pick-cnis"]`.
 - Com arquivo fixo: `"args": ["--cnis-pdf", "/home/voce/cnis.pdf"]`.
 - Com Browse e seletor: `"args": ["--browse", "--pick-cnis"]`.
 
-Ao receber `initialize`, o servidor responde com `serverInfo.name` igual a `govbr-mcp` e a versão do pacote (nesta release, `1.0.0-rc.3`).
+Ao receber `initialize`, o servidor responde com `serverInfo.name` igual a `govbr-mcp` e a versão do pacote (nesta release, `1.0.0-rc.4`).
 
 ## Remover
 
 `bash install.sh uninstall` remove a versão atual e aponta `current` de volta para `previous`, se existir. `bash install.sh uninstall <versão>` remove uma versão específica. `bash install.sh uninstall --all` apaga a pasta inteira, somente se ela tiver apenas o layout do instalador. Nenhum desses comandos altera a configuração do cliente; ao remover a instalação atual ou total, o script imprime os comandos `claude mcp remove` e `codex mcp remove` para você rodar se quiser apagar a entrada.
 
-Manualmente, apague a entrada do servidor na configuração do cliente, reinicie o cliente e rode `rm ~/.local/opt/govbr-mcp/current` e `rm -r ~/.local/opt/govbr-mcp/1.0.0-rc.3`.
+Manualmente, apague a entrada do servidor na configuração do cliente, reinicie o cliente e rode `rm ~/.local/opt/govbr-mcp/current` e `rm -r ~/.local/opt/govbr-mcp/1.0.0-rc.4`.
 
 O servidor não cria, não guarda e não lê arquivos próprios. Não há banco de dados nem histórico. Os resultados existem só enquanto o processo roda. Esses passos não removem o Browse, o `zenity` nem o `pdftotext`.
 
@@ -193,9 +217,9 @@ Os passos acima também não apagam o registro de arquivos recentes do GTK. Veja
 
 ## Voltar à versão anterior
 
-A versão anterior empacotada é a 1.0.0-rc.2, também candidata local e não publicada. Antes de trocar de versão, guarde o `.tar.gz` e o `.sha256` de cada versão instalada, não só a pasta. Não apague a versão anterior até a nova funcionar.
+A versão anterior empacotada é a 1.0.0-rc.3, também candidata local e não publicada. Antes de trocar de versão, guarde o `.tar.gz` e o `.sha256` de cada versão instalada, não só a pasta. Não apague a versão anterior até a nova funcionar.
 
-Com o instalador, `bash install.sh rollback` troca `current` com `previous` e testa a versão restaurada. Se `previous` não existir, reinstale a versão anterior a partir do pacote guardado: `bash install.sh install govbr-mcp-1.0.0-rc.2-x86_64-unknown-linux-gnu.tar.gz`.
+Com o instalador, `bash install.sh rollback` troca `current` com `previous` e testa a versão restaurada. Se `previous` não existir, reinstale a versão anterior a partir do pacote guardado: `bash install.sh install govbr-mcp-1.0.0-rc.3-x86_64-unknown-linux-gnu.tar.gz`.
 
 Manualmente, confira o `.sha256` guardado, instale o binário em `~/.local/opt/govbr-mcp/<versão anterior>/` e rode `ln -sfn <versão anterior> ~/.local/opt/govbr-mcp/current`. A configuração do cliente não muda.
 
@@ -216,7 +240,7 @@ Por padrão, o servidor devolve o link e as instruções. Com `--browse`, chama 
 
 A ferramenta `guide_cnis` devolve uma etapa por vez de uma receita fixa. Ela não abre nem lê páginas. Comece com `{"step":"login"}`.
 
-1. `login`: abra https://meu.inss.gov.br/#/login você mesmo, numa aba sua que o agente não controla. Nunca envie senha, código ou CPF ao agente.
+1. `login`: abra https://meu.inss.gov.br/#/login você mesmo, numa janela visível sua que o agente não controla. Nunca envie senha, código ou CPF ao agente.
 2. `search`: abra **Extrato de Contribuições (CNIS)** ou busque CNIS em **Do que você precisa?**. Clique em **Baixar Documento**.
 3. `select`: escolha **Vínculos e contribuições**, **Vínculos, contribuições e remunerações** ou **Contribuições por Ano Civil (a partir de 11/2019)**. A escolha inicia o download. O agente não escolhe o tipo de extrato por você. A opção com remunerações inclui valores de salário.
 4. `download`: confira nos downloads do navegador se o PDF foi salvo.
@@ -227,7 +251,7 @@ Cada resposta traz:
 - `instruction`: o que fazer nesta etapa.
 - `entry_controls`: rótulos em que basta um para começar a etapa.
 - `expected_controls`: rótulos que você deve encontrar na tela, em qualquer ordem.
-- `interruptions`: telas que podem surgir no meio da etapa. No login, são o segundo fator (verificação em duas etapas), o consentimento para o Meu INSS usar os dados da sua conta e o consentimento recusado. Você decide nessas telas. O agente não digita código nem autoriza nada no seu lugar.
+- `interruptions`: telas que podem surgir no meio da etapa. No login, são o segundo fator (verificação em duas etapas), captcha/hCaptcha, o consentimento para o Meu INSS usar os dados da sua conta e o consentimento recusado. Somente você resolve e decide nessas telas em navegador visível. O agente não digita código, não contorna captcha nem autoriza nada no seu lugar.
 - `confirm` e `next_step`: a pergunta a ser respondida e a etapa seguinte. O agente avança só depois do seu sim.
 - `recovery`: o que fazer quando um controle não aparece (`missing`), há opções parecidas (`ambiguous`), a sessão expira ou a tela de login volta (`session_expired`), ou você quer parar (`cancel`).
 - `manual_completion`: `true` só em `done`.
@@ -284,7 +308,9 @@ Cada chamada é uma nova escolha. O servidor não guarda resultado entre chamada
 
 ## Tempo, privacidade e limites
 
-- O diálogo fica aberto até 120 s. Depois da escolha, a leitura e o `pdftotext` têm 20 s no total. Configure o tempo limite de ferramentas do cliente para pelo menos 150 s.
+- **Tempo limite no cliente:**
+  - Com `--automate-cnis` (ou combinando `--automate-cnis` e `--pick-cnis`), configure o tempo limite de ferramenta para **pelo menos 180 s** (`180000` ms no OpenCode, `tool_timeout_sec = 180` na Codex CLI, `MCP_TOOL_TIMEOUT=180000` no Claude Code).
+  - Apenas com `--pick-cnis`, o diálogo fica aberto até 120 s e a leitura/extração via `pdftotext` têm 20 s no total; configure **pelo menos 150 s** (`150000` ms no OpenCode, `tool_timeout_sec = 150` na Codex CLI, `MCP_TOOL_TIMEOUT=150000` no Claude Code).
 - No OpenCode 2.5.1, verificado com um diálogo falso:
   - O servidor é lido em `mcp.servers.<nome>`. O formato plano `mcp.<nome>` também carrega. Uma entrada plana com `timeout` em forma de objeto é ignorada, e o log do OpenCode registra um aviso. Um `timeout` numérico na forma plana funciona, mas não está no esquema. Use a forma aninhada.
   - `timeout.execution` está em milissegundos e vale para cada servidor.
@@ -299,18 +325,19 @@ Cada chamada é uma nova escolha. O servidor não guarda resultado entre chamada
       "servers": {
         "govbr": {
           "type": "local",
-          "command": ["/home/voce/.local/opt/govbr-mcp/current/govbr-mcp", "--pick-cnis"],
-          "timeout": { "execution": 150000 }
+          "command": ["/home/voce/.local/opt/govbr-mcp/current/govbr-mcp", "--automate-cnis", "--pick-cnis"],
+          "timeout": { "execution": 180000 }
         }
       }
     }
   }
   ```
-- Na **Codex CLI**, adicione `tool_timeout_sec = 150` na seção `[mcp_servers.govbr]` de `~/.codex/config.toml`, ou no `config.toml` dentro de `$CODEX_HOME`. Se escolheu outro nome com `--name`, troque `govbr` pelo nome configurado. Essa chave foi verificada com a Codex CLI em um `HOME` isolado, onde `codex mcp get govbr` exibe `tool_timeout_sec: 150`.
-- No **Claude Code**, defina `MCP_TOOL_TIMEOUT=150000` no ambiente antes de iniciar o cliente. A variável aparece no binário do Claude Code, mas ainda não foi verificada de ponta a ponta em execução real.
+- Na **Codex CLI**, adicione `tool_timeout_sec = 180` (com `--automate-cnis`) ou `tool_timeout_sec = 150` (somente `--pick-cnis`) na seção `[mcp_servers.govbr]` de `~/.codex/config.toml`, ou no `config.toml` dentro de `$CODEX_HOME`. Se escolheu outro nome com `--name`, troque `govbr` pelo nome configurado. A chave `tool_timeout_sec` foi verificada com a Codex CLI em um `HOME` isolado via `codex mcp get govbr`.
+- No **Claude Code**, defina `MCP_TOOL_TIMEOUT=180000` (com `--automate-cnis`) ou `MCP_TOOL_TIMEOUT=150000` (somente `--pick-cnis`) no ambiente antes de iniciar o cliente. A variável aparece no binário do Claude Code, mas ainda não foi verificada de ponta a ponta em execução real.
 - Em uma área de trabalho real, o GTK pode registrar o arquivo escolhido na lista de arquivos recentes (`recently-used.xbel`). O servidor não controla esse registro.
 - Aceita só arquivo regular de até 20 MiB. O texto extraído tem limite de 8 MiB.
 - O reconhecimento por palavras não comprova origem, titularidade, autenticidade, tempo de contribuição nem direito a benefício. Uma referência MM/AAAA pode aparecer por vários motivos. PDFs digitalizados sem texto podem não ser reconhecidos.
+- **Escopo institucional e validação (V1-09):** `--automate-cnis` / `cnis_automation` foi verificada **apenas contra um portal sintético local** (Anomaly Browse 0.4.0) e não foi testada no Meu INSS real; rótulos reais divergentes acionam parada segura. Opera somente com o usuário presente em navegador visível, com login, 2FA, captcha/hCaptcha e consentimento exclusivamente humanos. Não há autorização expressa de gov.br, INSS, Serpro ou Receita Federal (ausência de proibição em termos não equivale a permissão). Serviços da Receita Federal (`cpf`, `fiscal`, `ir`) não são automatizados, e operação desassistida, polling/monitoramento, execução em lote, contorno de captcha e armazenamento ou repasse de credenciais, cookies ou tokens estão fora de escopo. Veja [docs/automation.md](docs/automation.md).
 
 ## Compilar a partir do código
 

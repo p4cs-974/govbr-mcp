@@ -71,12 +71,19 @@ impl BrowseDriver {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
-        let Ok(mut child) = command.spawn() else {
+        let Ok(child) = command.spawn() else {
             return Err(DriveError::Unavailable);
         };
-        let (Some(stdout), Some(stdin)) = (child.stdout.take(), child.stdin.take()) else {
-            kill_and_reap(&mut child).await;
-            return Err(DriveError::Unavailable);
+        let mut child_guard = ChildGuard(Some(child));
+        let (stdout, stdin) = {
+            let child = child_guard.0.as_mut().expect("child present");
+            match (child.stdout.take(), child.stdin.take()) {
+                (Some(stdout), Some(stdin)) => (stdout, stdin),
+                _ => {
+                    child_guard.kill_and_reap().await;
+                    return Err(DriveError::Unavailable);
+                }
+            }
         };
         match Self::from_io(
             (stdout, stdin),
@@ -89,11 +96,11 @@ impl BrowseDriver {
         .await
         {
             Ok(mut driver) => {
-                driver.child = Some(child);
+                driver.child = child_guard.take();
                 Ok(driver)
             }
             Err(err) => {
-                kill_and_reap(&mut child).await;
+                child_guard.kill_and_reap().await;
                 Err(err)
             }
         }
@@ -171,7 +178,7 @@ impl BrowseDriver {
                         drift_blocked: true,
                     });
                 }
-                if is_tab_lost(&texts) {
+                if is_tab_lost(&self.tab_id, &texts) {
                     self.dirty_busy = false;
                     return Err(DriveError::TabLost);
                 }
@@ -183,12 +190,11 @@ impl BrowseDriver {
                     {
                         continue;
                     }
+                    if Instant::now() >= deadline {
+                        return Err(DriveError::Timeout);
+                    }
                     self.dirty_busy = false;
-                    return Err(if Instant::now() >= deadline {
-                        DriveError::Timeout
-                    } else {
-                        DriveError::Protocol
-                    });
+                    return Err(DriveError::Protocol);
                 }
                 if is_execute_timeout(&texts) {
                     self.dirty_busy = false;
@@ -251,7 +257,7 @@ impl Driver for BrowseDriver {
                 .iter()
                 .filter_map(|c| c.as_text().map(|t| t.text.as_str()))
                 .collect();
-            if is_tab_lost(&texts) {
+            if is_tab_lost(&self.tab_id, &texts) {
                 return Err(DriveError::TabLost);
             }
             if is_disconnected_browser(&texts) {
@@ -288,14 +294,41 @@ impl Driver for BrowseDriver {
 impl Drop for BrowseDriver {
     fn drop(&mut self) {
         drop(self.client.take());
-        if let Some(mut child) = self.child.take() {
-            let _ = child.start_kill();
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn(async move {
-                    let _ = tokio::time::timeout(DROP_REAP_LIMIT, child.wait()).await;
-                });
-            }
+        if let Some(child) = self.child.take() {
+            reap_on_drop(child);
         }
+    }
+}
+
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn take(&mut self) -> Option<Child> {
+        self.0.take()
+    }
+
+    async fn kill_and_reap(&mut self) {
+        if let Some(child) = self.0.as_mut() {
+            kill_and_reap(child).await;
+            self.0 = None;
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(child) = self.0.take() {
+            reap_on_drop(child);
+        }
+    }
+}
+
+fn reap_on_drop(mut child: Child) {
+    let _ = child.start_kill();
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            let _ = tokio::time::timeout(DROP_REAP_LIMIT, child.wait()).await;
+        });
     }
 }
 
@@ -305,10 +338,12 @@ async fn kill_and_reap(child: &mut Child) {
     let _ = tokio::time::timeout(REAP_LIMIT, child.wait()).await;
 }
 
-fn is_tab_lost(texts: &[&str]) -> bool {
+fn is_tab_lost(tab_id: &str, texts: &[&str]) -> bool {
+    let quoted = format!("`{tab_id}` is gone");
+    let bare = format!("{tab_id} is gone");
     texts
         .iter()
-        .any(|t| t.contains("is gone") || t.contains("No tab has the id"))
+        .any(|t| t.contains(&quoted) || t.contains(&bare) || t.contains("No tab has the id"))
 }
 
 fn is_execute_timeout(texts: &[&str]) -> bool {
@@ -696,6 +731,7 @@ mod tests {
     async fn closed_tab_errors_map_to_tab_lost() {
         for msg in [
             "`govbr-mcp-cnis-4242` is gone (the tab was closed in the browser).",
+            "govbr-mcp-cnis-4242 is gone",
             "No tab has the id `govbr-mcp-cnis-4242`.",
         ] {
             let fake =
@@ -708,6 +744,18 @@ mod tests {
                 Some(DriveError::TabLost)
             );
         }
+    }
+
+    #[tokio::test]
+    async fn unrelated_is_gone_message_is_not_classified_as_tab_lost() {
+        let fake = FakeBrowse::with_execute_reply(CallToolResult::error(vec![ContentBlock::text(
+            "tab: 123\n\nError: something is gone in page script",
+        )]));
+        let mut driver = connect_fake(fake).await;
+        assert_eq!(
+            driver.run_code("observe", 5000).await.err(),
+            Some(DriveError::Protocol)
+        );
     }
 
     #[tokio::test]
@@ -767,7 +815,15 @@ mod tests {
             short_driver.run_code("still-busy", 50).await.err(),
             Some(DriveError::Timeout)
         );
-        fake.unblock_execute.notify_one();
+        assert!(short_driver.dirty_busy);
+        let unblock_short = fake.unblock_execute.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            unblock_short.notify_one();
+        });
+        let recovered_after_timeout = short_driver.run_code("recover", 500).await.unwrap();
+        assert_eq!(recovered_after_timeout.value, json!({ "o": "blank" }));
+        assert!(!short_driver.dirty_busy);
     }
 
     #[tokio::test]
@@ -878,6 +934,27 @@ mod tests {
         drop(driver);
         assert_pid_gone(&exec_pid).await;
         remove([&script_exec, &pid_exec]);
+
+        // Cancelamento no meio de initialize também mata e recolhe o filho.
+        let (cmd_cancel, script_cancel, pid_cancel) = sh_child("cancel-init", NEVER_ANSWERS);
+        {
+            let launch_fut = BrowseDriver::launch_with(
+                cmd_cancel,
+                TAB_ID.to_string(),
+                Duration::from_secs(10),
+                Duration::from_millis(250),
+                Duration::from_millis(100),
+                Duration::from_millis(100),
+            );
+            tokio::pin!(launch_fut);
+            tokio::select! {
+                _ = &mut launch_fut => panic!("launch_with finished on hung init"),
+                _ = read_pid(&pid_cancel) => {}
+            }
+        }
+        let pid = read_pid(&pid_cancel).await;
+        assert_pid_gone(&pid).await;
+        remove([&script_cancel, &pid_cancel]);
     }
 
     #[tokio::test]

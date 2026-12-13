@@ -135,6 +135,8 @@ impl GovBr {
         }
         if automation.is_none() {
             tool_router.remove_route("cnis_automation");
+        } else if let Some(route) = tool_router.map.get_mut("guide_cnis") {
+            route.attr.description = Some(guide_cnis_with_automation_description().into());
         }
         Self {
             browse,
@@ -224,7 +226,7 @@ impl GovBr {
         }
     }
 
-    /// Automação opcional do extrato CNIS no Meu INSS via Anomaly Browse (somente com --automate-cnis). Opera apenas nas origens fixas do Meu INSS e da entrada do gov.br, em uma janela dedicada do govbr-mcp. Não aceita URL, seletor, script, aba nem caminho. Login, 2FA, captcha e consentimento ficam só com o usuário (action start, depois action resume). Na tela de escolha, pergunte ao usuário e nunca escolha por ele; a opção com remunerações exige salary_confirmed=true só após concordância expressa. Não afirma que o download foi salvo no disco; o cliente MCP deve usar tempo limite de pelo menos 120 s.
+    /// Ferramenta principal de automação do extrato CNIS no Meu INSS via Anomaly Browse (quando --automate-cnis está ativo). Opera apenas nas origens fixas do Meu INSS e da entrada do gov.br, em uma janela dedicada do govbr-mcp. Não aceita URL, seletor, script, aba nem caminho. Login, 2FA, captcha e consentimento ficam só com o usuário (action start, depois action resume). Na tela de escolha, pergunte ao usuário e nunca escolha por ele; a opção com remunerações exige salary_confirmed=true só após concordância expressa. Chame action stop ao terminar ou interromper. Não afirma que o download foi salvo no disco; o cliente MCP deve usar tempo limite de pelo menos 180 s.
     #[tool]
     async fn cnis_automation(
         &self,
@@ -255,7 +257,11 @@ impl GovBr {
 }
 
 const BASE_INSTRUCTIONS: &str = "Catálogo fixo de serviços do gov.br. Use search_services para achar o id: com um resultado, use open_service para o link oficial; com vários, pergunte ao usuário qual quer antes de abrir. Para o extrato CNIS, use guide_cnis a partir de login e avance só depois que o usuário confirmar. O agente nunca escolhe o tipo de extrato pelo usuário, nem diz que o download ou a conferência aconteceu, salvo se o usuário ou o resultado da ferramenta disser isso. Use cnis_summary só quando o usuário pedir a conferência opcional e a ferramenta estiver listada.";
-const AUTOMATION_INSTRUCTIONS_SUFFIX: &str = " Com cnis_automation listada, comece por action start, devolva ao usuário a entrada no gov.br e chame action resume quando ele terminar; na tela choice_required, pergunte qual extrato ele quer (nunca escolha por ele) e só então chame action download.";
+const AUTOMATION_INSTRUCTIONS: &str = "Catálogo fixo de serviços do gov.br. Use search_services para achar o id: com um resultado, use open_service para o link oficial; com vários, pergunte ao usuário qual quer antes de abrir. Para o extrato CNIS, use cnis_automation primeiro: comece por action start, devolva ao usuário login, 2FA, captcha e consentimento na janela aberta e chame action resume quando ele terminar; na tela choice_required, pergunte qual extrato ele quer (para vinculos_contribuicoes_remuneracoes, exija concordância expressa e salary_confirmed=true), depois chame action download e, ao terminar ou interromper, chame action stop. Use guide_cnis apenas como guia manual alternativo se o usuário preferir ou se a automação não estiver disponível. O agente nunca escolhe o tipo de extrato pelo usuário, nem diz que o download ou a conferência aconteceu, salvo se o usuário ou o resultado da ferramenta disser isso. Use cnis_summary só quando o usuário pedir a conferência opcional e a ferramenta estiver listada.";
+
+fn guide_cnis_with_automation_description() -> &'static str {
+    "Prefira cnis_automation quando estiver listada para conduzir o extrato CNIS no navegador. Use guide_cnis apenas como guia manual alternativo (sem acessar a página) se o usuário preferir ou se a automação não estiver disponível. Comece por login e só avance para next_step depois que o usuário confirmar a pergunta confirm."
+}
 
 /// Picker-mode description of cnis_summary: the dialog text verbatim, plus when and how to call it.
 fn picker_description() -> String {
@@ -270,7 +276,7 @@ impl ServerHandler for GovBr {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("govbr-mcp", env!("CARGO_PKG_VERSION")))
             .with_instructions(if self.automation.is_some() {
-                format!("{BASE_INSTRUCTIONS}{AUTOMATION_INSTRUCTIONS_SUFFIX}")
+                AUTOMATION_INSTRUCTIONS.to_string()
             } else {
                 BASE_INSTRUCTIONS.to_string()
             })

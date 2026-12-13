@@ -9,38 +9,88 @@ readonly DEFAULT_CLIENT_NAME="govbr"
 readonly DEFAULT_REPO="p4cs-974/govbr-mcp"
 readonly INIT_REQUEST='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"govbr-mcp-install","version":"0"}}}'
 readonly VERSION_RE='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'
-readonly SERVER_INFO_RE='"serverInfo"[[:space:]]*:[[:space:]]*\{(.*)'
+readonly SERVER_INFO_RE='"serverInfo"[[:space:]]*:[[:space:]]*(\{.*)'
 readonly NAME_RE='"name"[[:space:]]*:[[:space:]]*"([^"]*)"'
 readonly VERSION_JSON_RE='"version"[[:space:]]*:[[:space:]]*"([^"]*)"'
 
-ROOT="${GOVBR_MCP_HOME:-$HOME/.local/opt/govbr-mcp}"
-case "$ROOT" in
-  /*) ;;
-  *) ROOT="$PWD/$ROOT" ;;
-esac
-while [ "$ROOT" != "/" ] && [ "${ROOT%/}" != "$ROOT" ]; do
-  ROOT="${ROOT%/}"
-done
+ROOT=""
+ROOT_RAW=""
 WORK=""
 STAGING=""
 REHEARSE_DIR=""
 
 die() { printf 'erro: %s\n' "$*" >&2; exit 1; }
+self_cmd() {
+  if [ -x "$0" ]; then
+    printf '%s\n' "$0"
+  else
+    printf 'bash %s\n' "$0"
+  fi
+}
+
 usage_error() {
-  printf 'uso incorreto: %s\nRode "%s --help" para ver as opções.\n' "$*" "$0" >&2
+  printf 'uso incorreto: %s\nRode "%s --help" para ver as opções.\n' "$*" "$(self_cmd)" >&2
   exit 2
 }
 
+init_root() {
+  if [ -n "${GOVBR_MCP_HOME:-}" ]; then
+    ROOT="$GOVBR_MCP_HOME"
+  elif [ -n "${HOME:-}" ]; then
+    ROOT="$HOME/.local/opt/govbr-mcp"
+  else
+    ROOT=""
+    return 0
+  fi
+  while [ "$ROOT" != "/" ] && [ "${ROOT%/}" != "$ROOT" ]; do
+    ROOT="${ROOT%/}"
+  done
+  [ -n "$ROOT" ] || die "caminho de instalação inválido"
+  if [ -L "$ROOT" ]; then
+    ROOT_RAW="$ROOT"
+  fi
+  if command -v readlink >/dev/null 2>&1; then
+    ROOT="$(readlink -m -- "$ROOT")"
+  else
+    case "$ROOT" in
+      /*) ;;
+      *) ROOT="$PWD/$ROOT" ;;
+    esac
+  fi
+}
+
+check_safe_root() {
+  local safe_home=""
+  [ -n "$ROOT" ] || die "defina HOME ou GOVBR_MCP_HOME"
+  if [ -n "$ROOT_RAW" ] || [ -L "$ROOT" ]; then
+    die "$ROOT não é uma pasta (symlink recusado)"
+  fi
+  if [ -n "${HOME:-}" ]; then
+    safe_home="$(readlink -m -- "${HOME}")"
+  fi
+  case "$ROOT" in
+    /) die "caminho de instalação inseguro: $ROOT" ;;
+  esac
+  if [ -n "$safe_home" ] && [ "$ROOT" = "$safe_home" ]; then
+    die "caminho de instalação inseguro: $ROOT"
+  fi
+}
+
 cleanup() {
-  if [ -n "$STAGING" ]; then rm -rf -- "${STAGING:?}"; fi
+  if [ -n "$STAGING" ]; then
+    chmod -R u+rwX -- "$STAGING" 2>/dev/null || true
+    rm -rf -- "${STAGING:?}"
+  fi
   if [ -n "$REHEARSE_DIR" ]; then rm -rf -- "${REHEARSE_DIR:?}"; fi
   if [ -n "$WORK" ]; then rm -rf -- "${WORK:?}"; fi
   return 0
 }
 
 usage() {
+  local cmd
+  cmd="$(self_cmd)"
   cat <<EOF2
-Uso: $0 <comando> [opções]
+Uso: $cmd <comando> [opções]
 
 Comandos:
   install <arquivo.tar.gz> [--sha256 <arquivo.sha256>] [--replace]
@@ -59,7 +109,7 @@ Comandos:
   uninstall [<versão>|--all]
         Remove a versão atual (ou a indicada). --all remove toda a instalação.
 
-Instalação em: $ROOT
+Instalação em: ${ROOT:-(defina HOME ou GOVBR_MCP_HOME)}
 O comando install nunca altera configurações de clientes; só 'client claude' ou 'client codex' faz isso.
 EOF2
 }
@@ -84,9 +134,8 @@ archive_version() {
   printf '%s\n' "$v"
 }
 
-verify_checksum() { # $1 arquivo, $2 arquivo de checksum
-  local archive="$1" sumfile="$2" base lines line hash actual
-  base="$(basename -- "$archive")"
+verify_checksum() { # $1 arquivo, $2 arquivo de checksum, $3 nome esperado (opcional)
+  local archive="$1" sumfile="$2" base="${3:-$(basename -- "$1")}" lines line hash actual
   [ -f "$sumfile" ] || die "arquivo de checksum não encontrado: $sumfile"
   lines="$(grep -c '' "$sumfile" || true)"
   [ "$lines" = 1 ] || die "o checksum deve ter exatamente uma linha: $sumfile"
@@ -94,7 +143,7 @@ verify_checksum() { # $1 arquivo, $2 arquivo de checksum
   hash="${line%%  *}"
   [[ "$hash" =~ ^[0-9a-f]{64}$ ]] || die "checksum malformado em $sumfile"
   [ "$line" = "$hash  $base" ] || die "o checksum não corresponde ao arquivo $base"
-  actual="$(sha256sum -- "$archive")"
+  actual="$(sha256sum < "$archive")"
   actual="${actual%% *}"
   [ "$actual" = "$hash" ] || die "checksum não confere: o arquivo pode estar corrompido"
 }
@@ -129,18 +178,92 @@ check_members() { # $1 arquivo, $2 pasta de topo
   [ "$found" = 1 ] || die "o arquivo não contém o binário $SERVER_NAME"
 }
 
+# Extrai os campos de nível 1 de um objeto JSON "{...}" respeitando chaves e strings balanceadas.
+extract_json_top() { # $1 string iniciando com '{'
+  local s="$1" len="${#1}" i=0 depth=0 in_str=0 esc=0 ch out=""
+  while [ "$i" -lt "$len" ]; do
+    ch="${s:$i:1}"
+    if [ "$in_str" = 1 ]; then
+      if [ "$depth" -eq 1 ]; then out+="$ch"; fi
+      if [ "$esc" = 1 ]; then
+        esc=0
+      elif [ "$ch" = '\' ]; then
+        esc=1
+      elif [ "$ch" = '"' ]; then
+        in_str=0
+      fi
+    else
+      case "$ch" in
+        '"')
+          in_str=1
+          if [ "$depth" -eq 1 ]; then out+="$ch"; fi
+          ;;
+        '{')
+          depth=$((depth + 1))
+          if [ "$depth" -eq 1 ]; then out+="$ch"; fi
+          ;;
+        '}')
+          if [ "$depth" -eq 1 ]; then
+            out+="$ch"
+            printf '%s\n' "$out"
+            return 0
+          fi
+          depth=$((depth - 1))
+          ;;
+        *)
+          if [ "$depth" -eq 1 ]; then out+="$ch"; fi
+          ;;
+      esac
+    fi
+    i=$((i + 1))
+  done
+  return 1
+}
+
 # Imprime "nome versão" se o binário responder ao initialize via stdio.
 probe_server() { # $1 binário
-  local out line rest name="" version=""
+  local out line obj name="" version=""
   out="$(printf '%s\n' "$INIT_REQUEST" | timeout 10 "$1" 2>/dev/null || true)"
-  line="${out%%$'\n'*}"
-  [[ "$line" =~ $SERVER_INFO_RE ]] || return 1
-  rest="${BASH_REMATCH[1]}"
-  rest="${rest%%\}*}"
-  if [[ "$rest" =~ $NAME_RE ]]; then name="${BASH_REMATCH[1]}"; fi
-  if [[ "$rest" =~ $VERSION_JSON_RE ]]; then version="${BASH_REMATCH[1]}"; fi
-  [ -n "$name" ] && [ -n "$version" ] || return 1
-  printf '%s %s\n' "$name" "$version"
+  [ -n "$out" ] || return 1
+  if command -v python3 >/dev/null 2>&1; then
+    printf '%s\n' "$out" | python3 -I -c '
+import json, sys
+for line in sys.stdin:
+    try:
+        msg = json.loads(line)
+    except Exception:
+        continue
+    if (
+        isinstance(msg, dict)
+        and msg.get("id") == 1
+        and not isinstance(msg.get("id"), bool)
+        and isinstance(msg.get("result"), dict)
+    ):
+        info = msg["result"].get("serverInfo")
+        if isinstance(info, dict):
+            name = info.get("name")
+            version = info.get("version")
+            if isinstance(name, str) and name and isinstance(version, str) and version:
+                print(f"{name} {version}")
+                sys.exit(0)
+sys.exit(1)
+'
+    return $?
+  fi
+  while IFS= read -r line || [ -n "$line" ]; do
+    [[ "$line" =~ \"id\"[[:space:]]*:[[:space:]]*1([^0-9]|$) ]] || continue
+    [[ "$line" =~ $SERVER_INFO_RE ]] || continue
+    obj="$(extract_json_top "${BASH_REMATCH[1]}")" || continue
+    name=""
+    version=""
+    if [[ "$obj" =~ $NAME_RE ]]; then name="${BASH_REMATCH[1]}"; fi
+    if [[ "$obj" =~ $VERSION_JSON_RE ]]; then version="${BASH_REMATCH[1]}"; fi
+    if [ -n "$name" ] && [ -n "$version" ]; then
+      printf '%s %s\n' "$name" "$version"
+      return 0
+    fi
+  done <<< "$out"
+  return 1
 }
 
 check_binary() { # $1 binário, $2 versão esperada
@@ -161,46 +284,55 @@ file_sha() {
 }
 
 set_link() { # $1 nome do link, $2 versão (alvo relativo)
-  ln -s -- "$2" "$ROOT/.link.$1.$$"
-  mv -T -- "$ROOT/.link.$1.$$" "$ROOT/$1"
+  local tmp="$ROOT/.link.$1.$$"
+  rm -f -- "$tmp"
+  ln -s -- "$2" "$tmp" || { rm -f -- "$tmp"; return 1; }
+  mv -T -- "$tmp" "$ROOT/$1" || { rm -f -- "$tmp"; return 1; }
 }
 
 switch_current() { # $1 versão
   local old=""
   if [ -L "$ROOT/current" ]; then old="$(readlink "$ROOT/current")"; fi
-  if [ -n "$old" ] && [ "$old" != "$1" ]; then set_link previous "$old"; fi
-  set_link current "$1"
+  if [ -n "$old" ] && [ "$old" != "$1" ]; then
+    set_link previous "$old" || return 1
+  fi
+  set_link current "$1" || return 1
 }
 
 restore_backup() { # $1 pasta de backup (pode ser vazia), $2 destino
-  if [ -n "$1" ] && [ -e "$1/old" ]; then
+  if [ -n "$1" ] && { [ -e "$1/old" ] || [ -L "$1/old" ]; }; then
     mv -- "$1/old" "$2"
     rm -rf -- "${1:?}"
   fi
 }
 
 print_next() { # $1 versão
+  local cmd
+  cmd="$(self_cmd)"
   printf '\nInstalado: %s/%s\n' "$ROOT" "$1"
   printf 'Caminho estável para os clientes: %s/current/%s\n' "$ROOT" "$SERVER_NAME"
   printf 'Próximos passos:\n'
-  printf '  %s doctor                 verificar a máquina\n' "$0"
-  printf '  %s client claude          registrar no Claude Code (ou: codex, print)\n' "$0"
+  printf '  %s doctor                 verificar a máquina\n' "$cmd"
+  printf '  %s client claude          registrar no Claude Code (ou: codex, print)\n' "$cmd"
   printf 'Nenhuma configuração de cliente foi alterada.\n'
 }
 
 install_archive() { # $1 arquivo, $2 checksum, $3 substituir (0|1)
-  local archive="$1" sumfile="$2" replace="$3" base version top bin target backup="" current_hash new_hash
+  local archive="$1" sumfile="$2" replace="$3" base version top work_archive bin target backup="" current_hash new_hash had_prev=0 old_prev=""
 
+  check_safe_root
   base="$(basename -- "$archive")"
   version="$(archive_version "$base")" \
     || die "nome de arquivo inesperado: $base (esperado govbr-mcp-<versão>-$TARGET.tar.gz)"
   top="govbr-mcp-$version-$TARGET"
-  verify_checksum "$archive" "$sumfile"
-  check_members "$archive" "$top"
+  work_archive="$WORK/archive.tar.gz"
+  cp -- "$archive" "$work_archive" || die "não consegui copiar o arquivo $archive"
+  verify_checksum "$work_archive" "$sumfile" "$base"
+  check_members "$work_archive" "$top"
 
   mkdir -p -- "$ROOT"
   STAGING="$(mktemp -d "$ROOT/.staging.XXXXXX")"
-  tar -xzf "$archive" -C "$STAGING" --no-same-owner
+  tar -xzf "$work_archive" -C "$STAGING" --no-same-owner
   mv -- "$STAGING/$top" "$STAGING/$version"
   bin="$STAGING/$version/$SERVER_NAME"
   [ -x "$bin" ] || die "o binário extraído não é executável"
@@ -210,14 +342,27 @@ install_archive() { # $1 arquivo, $2 checksum, $3 substituir (0|1)
 
   target="$ROOT/$version"
   if [ -e "$target" ] || [ -L "$target" ]; then
-    new_hash="$(file_sha "$bin")"
-    current_hash=""
-    if [ -f "$target/$SERVER_NAME" ]; then current_hash="$(file_sha "$target/$SERVER_NAME")"; fi
-    if [ "$new_hash" = "$current_hash" ]; then
-      printf 'Versão %s já instalada (binário idêntico).\n' "$version"
-      switch_current "$version"
-      print_next "$version"
-      return 0
+    if [ "$replace" != 1 ] && [ ! -L "$target" ] && [ -d "$target" ]; then
+      new_hash="$(file_sha "$bin")"
+      current_hash=""
+      if [ -f "$target/$SERVER_NAME" ]; then current_hash="$(file_sha "$target/$SERVER_NAME")"; fi
+      if [ "$new_hash" = "$current_hash" ]; then
+        printf 'Versão %s já instalada (binário idêntico).\n' "$version"
+        if [ -L "$ROOT/previous" ]; then
+          had_prev=1
+          old_prev="$(readlink "$ROOT/previous")"
+        fi
+        if ! switch_current "$version"; then
+          if [ "$had_prev" = 1 ]; then
+            set_link previous "$old_prev" || true
+          else
+            rm -f -- "$ROOT/previous"
+          fi
+          die "não consegui trocar a versão atual"
+        fi
+        print_next "$version"
+        return 0
+      fi
     fi
     [ "$replace" = 1 ] || die "a versão $version já existe com conteúdo diferente; use --replace para substituí-la"
     backup="$(mktemp -d "$ROOT/.backup.$version.XXXXXX")"
@@ -228,7 +373,16 @@ install_archive() { # $1 arquivo, $2 checksum, $3 substituir (0|1)
     restore_backup "$backup" "$target"
     die "não consegui colocar a versão em $target"
   fi
+  if [ -L "$ROOT/previous" ]; then
+    had_prev=1
+    old_prev="$(readlink "$ROOT/previous")"
+  fi
   if ! switch_current "$version"; then
+    if [ "$had_prev" = 1 ]; then
+      set_link previous "$old_prev" || true
+    else
+      rm -f -- "$ROOT/previous"
+    fi
     rm -rf -- "${target:?}"
     restore_backup "$backup" "$target"
     die "não consegui trocar a versão atual"
@@ -267,11 +421,14 @@ cmd_github() {
     esac
     shift
   done
-  [ -n "$tag" ] || usage_error "informe a tag, por exemplo v1.0.0-rc.3"
+  [ -n "$tag" ] || usage_error "informe a tag, por exemplo v1.0.0-rc.4"
   [[ "$tag" =~ ^v(.+)$ ]] || usage_error "a tag deve começar com v"
   ver="${BASH_REMATCH[1]}"
   [[ "$ver" =~ $VERSION_RE ]] || die "tag inválida: $tag"
-  [[ "$repo" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || usage_error "repositório inválido: $repo"
+  [[ "$repo" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || usage_error "repositório inválido: $repo"
+  case "$repo" in
+    *..*) usage_error "repositório inválido: $repo" ;;
+  esac
 
   command -v gh >/dev/null 2>&1 || die "gh (GitHub CLI) não encontrado no PATH"
   gh auth status >/dev/null 2>&1 || die "gh não está autenticado; rode 'gh auth login' e tente de novo"
@@ -282,10 +439,16 @@ cmd_github() {
   printf 'Baixando %s (%s) de %s...\n' "$name" "$tag" "$repo"
   gh release download "$tag" -R "$repo" -p "$name" -p "$name.sha256" -D "$dl" \
     || die "falha ao baixar a release $tag de $repo"
+  [ -f "$dl/$name" ] || die "arquivo baixado não encontrado: $name"
   install_archive "$dl/$name" "$dl/$name.sha256" "$replace"
 }
 
 cmd_doctor() {
+  if [ $# -eq 1 ] && { [ "$1" = -h ] || [ "$1" = --help ]; }; then
+    usage; exit 0
+  fi
+  [ $# -eq 0 ] || usage_error "doctor não aceita argumentos"
+  [ -n "$ROOT" ] || die "defina HOME ou GOVBR_MCP_HOME"
   local bad=0 bin="$ROOT/current/$SERVER_NAME" first info name version help_out flag found="" glibc_v="desconhecida" glibc_ok=0
 
   if [ "$(uname -m)" = x86_64 ]; then
@@ -333,15 +496,15 @@ cmd_doctor() {
       printf 'info    automação do navegador: não suportada por esta versão (orientação guiada)\n'
     fi
   else
-    printf 'falta   nenhuma versão instalada em %s (rode: %s install <arquivo>)\n' "$ROOT" "$0"; bad=1
+    printf 'falta   nenhuma versão instalada em %s (rode: %s install <arquivo>)\n' "$ROOT" "$(self_cmd)"; bad=1
   fi
 
   if command -v browse >/dev/null 2>&1; then
     printf 'ok      browse: encontrado (necessário para --browse e --automate-cnis)\n'
+    printf '        para conferir a conexão, rode você mesmo: browse status\n'
   else
     printf 'ausente browse: necessário para --browse e --automate-cnis; veja https://github.com/anomalyco/browse\n'
   fi
-  printf '        para conferir a conexão, rode você mesmo: browse status\n'
   if command -v zenity >/dev/null 2>&1; then
     printf 'ok      zenity: escolha de arquivo na janela (--pick-cnis)\n'
   else
@@ -386,9 +549,11 @@ rehearse() { # usa os arrays add e get
   else
     REHEARSE_DIR="$(mktemp -d)"
   fi
-  mkdir -p -- "$REHEARSE_DIR/.config" "$REHEARSE_DIR/.codex" "$REHEARSE_DIR/.claude" "$REHEARSE_DIR/.local/share"
+  mkdir -p -- "$REHEARSE_DIR/.config" "$REHEARSE_DIR/.codex" "$REHEARSE_DIR/.claude" \
+    "$REHEARSE_DIR/.local/share" "$REHEARSE_DIR/.local/state" "$REHEARSE_DIR/.cache"
   local -a envs=(
     "HOME=$REHEARSE_DIR" "XDG_CONFIG_HOME=$REHEARSE_DIR/.config" "XDG_DATA_HOME=$REHEARSE_DIR/.local/share"
+    "XDG_STATE_HOME=$REHEARSE_DIR/.local/state" "XDG_CACHE_HOME=$REHEARSE_DIR/.cache"
     "CODEX_HOME=$REHEARSE_DIR/.codex" "CLAUDE_CONFIG_DIR=$REHEARSE_DIR/.claude"
   )
   out="$(env "${envs[@]}" timeout 60 "${add[@]}" 2>&1 && env "${envs[@]}" timeout 60 "${get[@]}" 2>&1)" || rc=1
@@ -427,6 +592,7 @@ cmd_client() {
     shift
   done
   [[ "$name" =~ ^[A-Za-z0-9_-]+$ ]] || usage_error "nome inválido: $name"
+  [ -n "$ROOT" ] || die "defina HOME ou GOVBR_MCP_HOME"
 
   bin="$ROOT/current/$SERVER_NAME"
   [ -x "$bin" ] || die "nenhuma versão instalada; rode o comando install antes"
@@ -497,51 +663,82 @@ cmd_client() {
 
   printf "Registrado em %s como '%s'.\n" "$target" "$name"
   printf 'Reinicie o cliente para carregar o servidor.\n'
-  if [ "$pick" = 1 ] && [ "$target" = claude ]; then
-    printf 'Para o seletor de extrato, defina MCP_TOOL_TIMEOUT=150000 no ambiente do Claude Code (não verificado de ponta a ponta).\n'
-  fi
-  if [ "$pick" = 1 ] && [ "$target" = codex ]; then
-    printf "Para o seletor de extrato, adicione 'tool_timeout_sec = 150' em [mcp_servers.%s] de %s/config.toml.\n" "$name" "${CODEX_HOME:-$HOME/.codex}"
+  if [ "$automate" = 1 ] || [ "$pick" = 1 ]; then
+    local motivo timeout_ms timeout_s note="" codex_dir
+    if [ "$automate" = 1 ]; then
+      motivo="Para a automação do navegador"
+      if [ "$pick" = 1 ]; then motivo="Para a automação do navegador e o seletor de extrato"; fi
+      timeout_ms=180000
+      timeout_s=180
+      note=" (pelo menos 180 s)"
+    else
+      motivo="Para o seletor de extrato"
+      timeout_ms=150000
+      timeout_s=150
+    fi
+    case "$target" in
+      claude)
+        printf '%s, defina MCP_TOOL_TIMEOUT=%s%s no ambiente do Claude Code (não verificado de ponta a ponta).\n' "$motivo" "$timeout_ms" "$note"
+        ;;
+      codex)
+        codex_dir="${CODEX_HOME:-${HOME:-}/.codex}"
+        printf "%s, adicione 'tool_timeout_sec = %s'%s em [mcp_servers.%s] de %s/config.toml.\n" "$motivo" "$timeout_s" "$note" "$name" "$codex_dir"
+        ;;
+    esac
   fi
   printf 'Para remover depois: %s\n' "${rm[*]}"
 }
 
 cmd_rollback() {
   local cur prev
+  if [ $# -eq 1 ] && { [ "$1" = -h ] || [ "$1" = --help ]; }; then
+    usage; exit 0
+  fi
   [ $# -eq 0 ] || usage_error "rollback não aceita argumentos"
+  check_safe_root
   [ -L "$ROOT/current" ] || die "nenhuma versão atual em $ROOT"
   [ -L "$ROOT/previous" ] || die "não há versão anterior para voltar"
   cur="$(readlink "$ROOT/current")"
+  [[ "$cur" =~ $VERSION_RE ]] || die "link atual inválido: $cur"
   prev="$(readlink "$ROOT/previous")"
   [[ "$prev" =~ $VERSION_RE ]] || die "link anterior inválido: $prev"
-  [ -d "$ROOT/$prev" ] || die "a versão anterior ($prev) não está instalada"
+  [ -d "$ROOT/$prev" ] && [ ! -L "$ROOT/$prev" ] || die "a versão anterior ($prev) não está instalada"
   check_binary "$ROOT/$prev/$SERVER_NAME" "$prev"
 
-  set_link current "$prev"
-  set_link previous "$cur"
+  set_link current "$prev" || die "não consegui atualizar o link current"
+  if ! set_link previous "$cur"; then
+    set_link current "$cur" || true
+    die "não consegui atualizar o link previous"
+  fi
   if ! check_binary "$ROOT/current/$SERVER_NAME" "$prev"; then
-    set_link current "$cur"
-    set_link previous "$prev"
+    set_link current "$cur" || true
+    set_link previous "$prev" || true
     die "a versão $prev falhou no teste; voltei para $cur"
   fi
   printf 'Versão atual: %s (anterior: %s)\n' "$prev" "$cur"
 }
 
 uninstall_current() {
-  local cur prev=""
+  local cur prev="" prev_valid=0
+  check_safe_root
   [ -L "$ROOT/current" ] || die "nenhuma versão atual em $ROOT"
   cur="$(readlink "$ROOT/current")"
   [[ "$cur" =~ $VERSION_RE ]] || die "link atual inválido: $cur"
-  if [ -L "$ROOT/previous" ]; then prev="$(readlink "$ROOT/previous")"; fi
-  if [ -n "$prev" ] && [ "$prev" != "$cur" ] && [ -d "$ROOT/$prev" ]; then
-    set_link current "$prev"
+  if [ -L "$ROOT/previous" ]; then
+    prev="$(readlink "$ROOT/previous")"
+    if [[ "$prev" =~ $VERSION_RE ]] && [ "$prev" != "$cur" ] && [ -d "$ROOT/$prev" ] && [ ! -L "$ROOT/$prev" ]; then
+      prev_valid=1
+    fi
+  fi
+  if [ "$prev_valid" = 1 ]; then
+    set_link current "$prev" || die "não consegui atualizar o link current"
   else
     rm -f -- "$ROOT/current"
   fi
   rm -rf -- "${ROOT:?}/${cur:?}"
   rm -f -- "$ROOT/previous"
   printf 'Versão %s removida.\n' "$cur"
-  if [ -n "$prev" ] && [ "$prev" != "$cur" ] && [ -d "$ROOT/$prev" ]; then
+  if [ "$prev_valid" = 1 ]; then
     printf 'Versão atual: %s\n' "$prev"
   fi
   printf 'Configurações de clientes não foram alteradas. Para removê-las: claude mcp remove --scope user %s / codex mcp remove %s\n' "$DEFAULT_CLIENT_NAME" "$DEFAULT_CLIENT_NAME"
@@ -549,6 +746,7 @@ uninstall_current() {
 
 uninstall_version() { # $1 versão
   local v="$1"
+  check_safe_root
   [[ "$v" =~ $VERSION_RE ]] || usage_error "versão inválida: $v"
   [ -d "$ROOT/$v" ] && [ ! -L "$ROOT/$v" ] || die "a versão $v não está instalada"
   if [ -L "$ROOT/current" ] && [ "$(readlink "$ROOT/current")" = "$v" ]; then
@@ -564,14 +762,12 @@ uninstall_version() { # $1 versão
 
 uninstall_all() {
   local entry name
+  check_safe_root
   if [ ! -e "$ROOT" ] && [ ! -L "$ROOT" ]; then
     printf 'Nada a remover em %s.\n' "$ROOT"
     return 0
   fi
   [ -d "$ROOT" ] && [ ! -L "$ROOT" ] || die "$ROOT não é uma pasta"
-  case "$ROOT" in
-    /|"$HOME") die "caminho de instalação inseguro: $ROOT" ;;
-  esac
   shopt -s nullglob dotglob
   for entry in "$ROOT"/*; do
     name="${entry##*/}"
@@ -604,6 +800,7 @@ cmd_uninstall() {
 }
 
 main() {
+  init_root
   local cmd="${1:-}"
   case "$cmd" in
     "") usage >&2; exit 2 ;;
@@ -617,7 +814,7 @@ main() {
   case "$cmd" in
     install) cmd_install "$@" ;;
     github) cmd_github "$@" ;;
-    doctor) [ $# -eq 0 ] || usage_error "doctor não aceita argumentos"; cmd_doctor ;;
+    doctor) cmd_doctor "$@" ;;
     client) cmd_client "$@" ;;
     rollback) cmd_rollback "$@" ;;
     uninstall) cmd_uninstall "$@" ;;

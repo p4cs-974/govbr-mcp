@@ -1,5 +1,31 @@
 # Changelog
 
+## [1.0.0-rc.4] - 2026-12-13
+
+> Candidato local, não publicado. Ainda não há tag, release publicada nem pacote público. Substitui a 1.0.0-rc.3.
+
+### Adicionado
+
+- **V1-07 (`--automate-cnis` / `cnis_automation`, opt-in):** automação opcional do extrato CNIS no Meu INSS via Anomaly Browse em janela isolada (`newWindow: true`, grupo `govbr-mcp-cnis-<pid>`), com `allowedOrigins` fixas (`meu.inss.gov.br` e `sso.acesso.gov.br`), parada obrigatória em login/2FA/captcha/consentimento humanos, confirmação explícita para opções com remunerações (`salary_confirmed`) e observação de download (`download_observed` vs. `download_requested_unverified`). Documentada em `docs/automation.md`.
+- **V1-08 (instalador Linux privado):** `scripts/install.sh` empacotado dentro do `.tar.gz` (`0644`) para instalação sem Rust com verificação SHA-256 e `initialize`, `doctor`, `client claude|codex|print` (incluindo `--automate-cnis`), `rollback` e `uninstall`, além de suíte offline `scripts/install_test.sh`.
+- **V1-10 (endurecimento, roteamento e CLI):** `docs/automation.md` incluído no pacote (`0644`), suporte a `govbr-mcp --help` / `-h` saindo com código 0, timeout recomendado elevado para **180 s** em `--automate-cnis` e reconciliação de versão/documentação.
+
+### Segurança, escopo e limites (V1-09)
+
+- **Validado apenas em portal sintético local:** `cnis_automation` foi testado com Anomaly Browse 0.4.0 apenas contra portal sintético local e **ainda não foi testado no Meu INSS / gov.br em produção**; diferenças reais de tela acionam parada segura (`unrecognized_screen` / `ambiguous_control`).
+- **Somente navegador visível e login humano:** login, 2FA, captcha/hCaptcha e consentimento cabem exclusivamente ao usuário, sem acesso ou contorno por script.
+- **Sem autorização expressa de órgãos públicos:** não há autorização expressa de gov.br, INSS, Serpro ou Receita Federal, e a ausência de cláusula proibitiva em um termo não equivale a permissão. Serviços da Receita Federal (`cpf`, `fiscal`, `ir`) não são automatizados (RFB Termo de Uso §7.2.2–§7.2.4, IN RFB nº 2.320/2026, hCaptcha). Operação desassistida, polling/monitoramento, execução em lote, contorno de captcha e armazenamento/repasse de credenciais, cookies ou tokens ficam fora de escopo.
+
+### Pendências antes da publicação
+
+- Aprovação do candidato por Pedro.
+- Instalação do binário sem Rust por uma segunda pessoa, configurando cliente e executando a jornada em português com cancelamento.
+- Conversas em linguagem natural no OpenCode.
+- Verificação autenticada por um titular no Meu INSS real (incluindo o fluxo opt-in `--automate-cnis`).
+- Primeira execução real do CI no GitHub.
+- Confirmação de que o relato privado de vulnerabilidades do GitHub está ativo.
+- Criação da tag e da release.
+
 ## [1.0.0-rc.3] - 2026-12-13
 
 > Candidato local, não publicado. Ainda não há tag, release publicada nem pacote público. Substitui a 1.0.0-rc.2.

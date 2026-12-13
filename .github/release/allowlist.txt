@@ -8,4 +8,5 @@ CHANGELOG.md
 SECURITY.md
 LICENSE
 assets/icon.svg
+docs/automation.md
 scripts/install.sh

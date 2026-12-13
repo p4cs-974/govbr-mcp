@@ -447,6 +447,37 @@ fn cnis_pdf_flag_needs_exactly_one_path() {
     assert_eq!(run(&["--browse", "--browse"]), Some(2));
 }
 
+#[test]
+fn help_flags_print_usage_to_stdout_and_exit_zero() {
+    for flag in ["--help", "-h"] {
+        let out: Output = std::process::Command::new(env!("CARGO_BIN_EXE_govbr-mcp"))
+            .arg(flag)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{flag}");
+        assert!(out.stderr.is_empty(), "{flag} wrote to stderr");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(stdout, USAGE, "{flag}");
+        assert!(stdout.contains("--automate-cnis"), "{flag}");
+    }
+
+    for args in [
+        &["--browse", "--help"][..],
+        &["--help", "--browse"][..],
+        &["--cnis-pdf", "-h"][..],
+    ] {
+        let out: Output = std::process::Command::new(env!("CARGO_BIN_EXE_govbr-mcp"))
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?} wrote to stdout");
+        assert_eq!(String::from_utf8_lossy(&out.stderr), USAGE, "{args:?}");
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // V1-05: wire contract of the three modes, flags, and one-process picker journey.
 //

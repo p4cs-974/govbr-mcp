@@ -29,6 +29,7 @@ chmod 0755 "$work/$BIN_NAME"
 # Mutations run on the staged tree before the archive is built. $1 is the staging directory.
 mut_missing_license() { rm -- "$1/$top/LICENSE"; }
 mut_missing_icon() { rm -- "$1/$top/assets/icon.svg"; }
+mut_missing_automation_doc() { rm -- "$1/$top/docs/automation.md"; }
 mut_extra_file() { printf 'x\n' > "$1/$top/EXTRA.txt"; }
 mut_extra_nested() { mkdir -p "$1/$top/assets/sub" && printf 'x\n' > "$1/$top/assets/sub/extra.svg"; }
 mut_symlink() { ln -s README.md "$1/$top/LINK.md"; }
@@ -68,6 +69,7 @@ run_case() {
 run_case correct pass
 run_case missing-license fail mut_missing_license
 run_case missing-icon fail mut_missing_icon
+run_case missing-automation-doc fail mut_missing_automation_doc
 run_case extra-file fail mut_extra_file
 run_case extra-nested-file fail mut_extra_nested
 run_case symlink fail mut_symlink
@@ -75,13 +77,15 @@ run_case license-mode-0755 fail mut_license_exec
 run_case binary-mode-0644 fail mut_binary_readonly
 run_case assets-dir-0700 fail mut_assets_private
 
-# The assets folder must appear once in the expected listing, and no folder may be listed twice.
-assets_lines=$(expected_entries "$top" | grep -cFx "drwxr-xr-x $top/assets/")
-if [[ $assets_lines == 1 ]]; then
-  pass "expected_entries lists $top/assets/ once"
-else
-  fail "expected_entries lists $top/assets/ $assets_lines times"
-fi
+# The assets, docs and scripts folders must each appear once in the expected listing, and no folder may be listed twice.
+for dir in assets docs scripts; do
+  dir_lines=$(expected_entries "$top" | grep -cFx "drwxr-xr-x $top/$dir/")
+  if [[ $dir_lines == 1 ]]; then
+    pass "expected_entries lists $top/$dir/ once"
+  else
+    fail "expected_entries lists $top/$dir/ $dir_lines times"
+  fi
+done
 if [[ -z $(expected_entries "$top" | sort | uniq -d) ]]; then
   pass "expected_entries has no duplicate lines"
 else

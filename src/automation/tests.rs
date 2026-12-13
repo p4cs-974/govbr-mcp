@@ -1157,3 +1157,175 @@ async fn shutdown_closes_active_driver_within_bound_and_clears_session() {
     );
     assert_eq!(state2.lock().unwrap().drops, 1);
 }
+
+#[tokio::test]
+async fn open_protocol_error_clears_session_so_retry_start_succeeds() {
+    let (engine, state) = make_engine();
+    {
+        let mut st = state.lock().unwrap();
+        st.open_results.push_back(Err(DriveError::Protocol));
+        st.open_results.push_back(Ok(()));
+        st.run_steps.push_back(obs_sign_in());
+    }
+
+    let first = engine.handle(params(Action::Start)).await;
+    assert_eq!(first.status, Status::Failed);
+    assert_eq!(first.screen, Screen::None);
+    assert_eq!(first.download, DownloadState::None);
+    assert!(!first.acted);
+
+    let status = engine.handle(params(Action::Status)).await;
+    assert_eq!(status.status, Status::NotStarted);
+
+    let retry = engine.handle(params(Action::Start)).await;
+    assert_eq!(retry.status, Status::SignInRequired);
+    assert_eq!(retry.screen, Screen::SignIn);
+    assert!(retry.acted);
+
+    let st = state.lock().unwrap();
+    assert_eq!(st.launches, 2);
+    assert_eq!(st.opens.len(), 2);
+    assert_eq!(st.closes, 1);
+    assert_eq!(st.drops, 1);
+}
+
+#[tokio::test]
+async fn start_and_resume_after_download_return_already_requested() {
+    let (engine, state) = make_engine();
+    {
+        let mut st = state.lock().unwrap();
+        st.run_steps.push_back(obs_choices());
+        st.run_steps.push_back(obs_choices());
+        st.run_steps.push_back(click_ok(Some(true)));
+    }
+
+    assert_eq!(
+        engine.handle(params(Action::Start)).await.status,
+        Status::ChoiceRequired
+    );
+    let dl = engine
+        .handle(download_params(Choice::VinculosContribuicoes, false))
+        .await;
+    assert_eq!(dl.status, Status::DownloadObserved);
+    assert_eq!(dl.download, DownloadState::Observed);
+
+    let runs_after_dl = state.lock().unwrap().runs.len();
+
+    let res_resume = engine.handle(params(Action::Resume)).await;
+    assert_eq!(res_resume.status, Status::DownloadAlreadyRequested);
+    assert_eq!(res_resume.screen, Screen::Choices);
+    assert_eq!(res_resume.download, DownloadState::Observed);
+    assert!(!res_resume.acted);
+
+    let res_start = engine.handle(params(Action::Start)).await;
+    assert_eq!(res_start.status, Status::DownloadAlreadyRequested);
+    assert_eq!(res_start.screen, Screen::Choices);
+    assert_eq!(res_start.download, DownloadState::Observed);
+    assert!(!res_start.acted);
+
+    // No extra driver runs and last_status stays DownloadObserved.
+    assert_eq!(state.lock().unwrap().runs.len(), runs_after_dl);
+    let status = engine.handle(params(Action::Status)).await;
+    assert_eq!(status.status, Status::DownloadObserved);
+    assert_eq!(status.download, DownloadState::Observed);
+}
+
+#[tokio::test]
+async fn wrong_origin_with_mid_observe_cancel_or_failure_does_not_retain_download_requested() {
+    // 1. Mid-observe cancellation after WrongOrigin clears DownloadRequestedUnverified and sets ChoiceNotReady.
+    let (engine, state) = make_engine();
+    let (started_tx, started_rx) = oneshot::channel();
+    let (_gate_tx, gate_rx) = oneshot::channel();
+    {
+        let mut st = state.lock().unwrap();
+        st.run_steps.push_back(obs_choices());
+        st.run_steps.push_back(obs_choices());
+        st.run_steps.push_back(click_wrong_origin());
+        st.run_steps.push_back(FakeRunStep {
+            result: Ok(RunOutput {
+                value: json!({ "o": "sign_in" }),
+                drift_blocked: false,
+            }),
+            started_tx: Some(started_tx),
+            gate_rx: Some(gate_rx),
+        });
+    }
+
+    assert_eq!(
+        engine.handle(params(Action::Start)).await.status,
+        Status::ChoiceRequired
+    );
+    {
+        let dl_fut = engine.handle(download_params(Choice::VinculosContribuicoes, false));
+        tokio::pin!(dl_fut);
+        tokio::select! {
+            _ = &mut dl_fut => panic!("download future finished before follow-up observe gate"),
+            _ = started_rx => {}
+        }
+    }
+
+    let status = engine.handle(params(Action::Status)).await;
+    assert_eq!(status.status, Status::ChoiceNotReady);
+    assert_eq!(status.download, DownloadState::None);
+
+    // 2. Mid-observe failure after WrongOrigin also does not retain DownloadRequestedUnverified.
+    let (engine2, state2) = make_engine();
+    {
+        let mut st = state2.lock().unwrap();
+        st.run_steps.push_back(obs_choices());
+        st.run_steps.push_back(obs_choices());
+        st.run_steps.push_back(click_wrong_origin());
+        st.run_steps
+            .push_back(FakeRunStep::err(DriveError::Timeout));
+    }
+    assert_eq!(
+        engine2.handle(params(Action::Start)).await.status,
+        Status::ChoiceRequired
+    );
+    let dl_err = engine2
+        .handle(download_params(Choice::VinculosContribuicoes, false))
+        .await;
+    assert_eq!(dl_err.status, Status::TimedOut);
+    assert_eq!(dl_err.download, DownloadState::None);
+    assert_eq!(
+        engine2.handle(params(Action::Status)).await.status,
+        Status::TimedOut
+    );
+}
+
+#[tokio::test]
+async fn cancel_mid_click_in_resume_does_not_leave_sign_in_required_with_cnis_screen() {
+    let (engine, state) = make_engine();
+    let (started_tx, started_rx) = oneshot::channel();
+    let (_gate_tx, gate_rx) = oneshot::channel();
+    {
+        let mut st = state.lock().unwrap();
+        st.run_steps.push_back(obs_sign_in());
+        st.run_steps.push_back(obs_portal(0, 0, 0, 1, 0, 0, 0));
+        st.run_steps.push_back(FakeRunStep {
+            result: Ok(RunOutput {
+                value: json!({ "k": "clicked" }),
+                drift_blocked: false,
+            }),
+            started_tx: Some(started_tx),
+            gate_rx: Some(gate_rx),
+        });
+    }
+
+    assert_eq!(
+        engine.handle(params(Action::Start)).await.status,
+        Status::SignInRequired
+    );
+    {
+        let resume_fut = engine.handle(params(Action::Resume));
+        tokio::pin!(resume_fut);
+        tokio::select! {
+            _ = &mut resume_fut => panic!("resume future finished before click gate"),
+            _ = started_rx => {}
+        }
+    }
+
+    let status = engine.handle(params(Action::Status)).await;
+    assert_eq!(status.screen, Screen::Cnis);
+    assert_eq!(status.status, Status::ChoiceNotReady);
+}

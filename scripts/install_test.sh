@@ -170,12 +170,17 @@ esac
 SH
 }
 
-# Binário falso do govbr-mcp. Variantes: rc3 (sem --automate-cnis), automate, mudo (não responde).
+# Binário falso do govbr-mcp. Variantes: rc3 (sem --automate-cnis), automate, rc4 (stdout + exit 0), multiline_nested, mudo.
 make_fake_binary() { # $1 destino, $2 nome, $3 versão, $4 variante, $5 marcador
-  local dest="$1" name="$2" ver="$3" variant="$4" marker="${5:-}" usage
+  local dest="$1" name="$2" ver="$3" variant="$4" marker="${5:-}" usage help_cmd init_lines
   usage="uso: govbr-mcp [--browse] [--cnis-pdf CAMINHO | --pick-cnis]"
+  help_cmd="echo \"$usage\" >&2; exit 2"
   if [ "$variant" = automate ]; then
     usage="uso: govbr-mcp [--browse] [--automate-cnis] [--cnis-pdf CAMINHO | --pick-cnis]"
+    help_cmd="echo \"$usage\" >&2; exit 2"
+  elif [ "$variant" = rc4 ] || [ "$variant" = multiline_nested ]; then
+    usage="uso: govbr-mcp [--browse] [--automate-cnis] [--cnis-pdf CAMINHO | --pick-cnis]"
+    help_cmd="echo \"$usage\"; exit 0"
   fi
   if [ "$variant" = mudo ]; then
     write_shim "$dest" <<'SH'
@@ -184,14 +189,24 @@ exit 0
 SH
     return 0
   fi
+  if [ "$variant" = multiline_nested ]; then
+    init_lines=$(cat <<EOF_INNER
+printf '%s\n' 'log: iniciando servidor (linha nao json)'
+printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/progress","params":{"msg":"ok"}}'
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"$name","meta":{"nested":"a}b","version":"0.0"},"version":"$ver"},"instructions":"teste"}}'
+EOF_INNER
+)
+  else
+    init_lines="printf '%s\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"$name\",\"version\":\"$ver\"},\"instructions\":\"teste\"}}'"
+  fi
   cat > "$dest" <<EOF
 #!/bin/sh
 # binário falso ($marker)
 case "\${1:-}" in
-  --help|-h) echo "$usage" >&2; exit 2 ;;
+  --help|-h) $help_cmd ;;
 esac
 read -r _req || exit 0
-printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"$name","version":"$ver"},"instructions":"teste"}}'
+$init_lines
 EOF
   chmod 755 "$dest"
 }
@@ -512,6 +527,7 @@ case_doctor_rc3() {
   run doctor
   expect_rc 0
   expect_out "não suportada por esta versão (orientação guiada)"
+  expect_out "browse status"
   expect_out "Pronto: o núcleo está ok."
   expect_no_log "browse ::"
   end
@@ -528,14 +544,15 @@ case_doctor_automation() {
 }
 
 case_doctor_never_runs_browse() {
-  begin "doctor sem browse no PATH: informa ausência e nunca executa browse"
+  begin "doctor sem browse no PATH: informa ausência e omite dica browse status"
   new_env
   install_ver 1.0.0-rc.3 rc3 Y
   rm -f -- "$T/bin/browse"
   run doctor
   expect_rc 0
   expect_out "ausente browse"
-  expect_out "browse status"
+  expect_no_out "browse status"
+  expect_no_log "browse ::"
   end
 }
 
@@ -879,6 +896,157 @@ case_relative_root_normalized() {
   end
 }
 
+case_probe_server_multiline_nested() {
+  begin "probe_server aceita linha não-JSON inicial e serverInfo com objetos aninhados (com e sem python3)"
+  new_env
+  make_archive 1.0.0-rc.4 multiline_nested P
+  run install "$(arc 1.0.0-rc.4)"
+  expect_rc 0
+  expect_link "$ROOT/current" 1.0.0-rc.4
+
+  local nopy="$T/nopy"
+  mkdir -p "$nopy"
+  ln -sf -t "$nopy" /bin/* /usr/bin/* 2>/dev/null || true
+  rm -f -- "$nopy/python3" "$nopy/claude" "$nopy/codex" "$nopy/gh" "$nopy/browse"
+  OUT="$(env PATH="$T/bin:$nopy" "$INSTALL" install "$(arc 1.0.0-rc.4)" --replace 2>&1)"
+  RC=$?
+  expect_rc 0
+  expect_link "$ROOT/current" 1.0.0-rc.4
+  end
+}
+
+case_0644_runnable_hints() {
+  begin "cópia 0644 executada com bash imprime dicas executáveis com bash"
+  new_env
+  make_archive 1.0.0-rc.4 rc4 H
+  cp -- "$INSTALL" "$T/install-0644.sh"
+  chmod 0644 "$T/install-0644.sh"
+  OUT="$(bash "$T/install-0644.sh" install "$(arc 1.0.0-rc.4)" 2>&1)"
+  RC=$?
+  expect_rc 0
+  expect_out "bash $T/install-0644.sh doctor"
+  expect_out "bash $T/install-0644.sh client claude"
+  end
+}
+
+case_client_automate_timeout_hints() {
+  begin "client --automate-cnis (sozinho e com --pick-cnis) imprime dicas de timeout de 180 s"
+  new_env
+  install_ver 1.0.0-rc.4 rc4 T
+  run client claude --automate-cnis
+  expect_rc 0
+  expect_out "MCP_TOOL_TIMEOUT=180000"
+  expect_out "180"
+  expect_out "automação"
+  run client codex --automate-cnis
+  expect_rc 0
+  expect_out "tool_timeout_sec = 180"
+  expect_out "[mcp_servers.govbr]"
+  expect_out "$H/.codex/config.toml"
+  expect_out "automação"
+  run client claude --replace --automate-cnis --pick-cnis
+  expect_rc 0
+  expect_out "MCP_TOOL_TIMEOUT=180000"
+  expect_out "automação"
+  expect_out "seletor"
+  run client codex --replace --automate-cnis --pick-cnis
+  expect_rc 0
+  expect_out "tool_timeout_sec = 180"
+  expect_out "automação"
+  expect_out "seletor"
+  end
+}
+
+case_safe_root_and_unset_home() {
+  begin "recusa GOVBR_MCP_HOME=\$HOME/. e uninstall --all funciona sem HOME definido"
+  new_env
+  make_archive 1.0.0-rc.4 rc4 S
+  GOVBR_MCP_HOME="$HOME/." run install "$(arc 1.0.0-rc.4)"
+  expect_rc 1
+  expect_out "caminho de instalação inseguro"
+  expect_file "$H/.config"
+  GOVBR_MCP_HOME="$HOME/." run uninstall --all
+  expect_rc 1
+  expect_out "caminho de instalação inseguro"
+  expect_file "$H/.config"
+
+  run install "$(arc 1.0.0-rc.4)"
+  expect_rc 0
+  OUT="$(env -u HOME GOVBR_MCP_HOME="$ROOT" PATH="$PATH" "$INSTALL" uninstall --all 2>&1)"
+  RC=$?
+  expect_rc 0
+  expect_no_file "$ROOT"
+  end
+}
+
+case_replace_same_binary_updates_docs() {
+  begin "install --replace substitui mesmo quando o SHA do binário é idêntico"
+  new_env
+  local base="govbr-mcp-1.0.0-rc.4-x86_64-unknown-linux-gnu" stage
+  stage="$(mktemp -d "$T/rep1.XXXX")"
+  mkdir -p "$stage/$base/assets" "$stage/$base/docs"
+  make_fake_binary "$stage/$base/govbr-mcp" govbr-mcp 1.0.0-rc.4 rc4 SAME
+  printf 'doc antigo\n' > "$stage/$base/README.md"
+  printf 'auto antigo\n' > "$stage/$base/docs/automation.md"
+  printf '<svg/>\n' > "$stage/$base/assets/icon.svg"
+  tar -czf "$DIST/$base.tar.gz" -C "$stage" "$base"
+  (cd "$DIST" && sha256sum "$base.tar.gz" > "$base.tar.gz.sha256")
+  rm -rf -- "${stage:?}"
+
+  run install "$(arc 1.0.0-rc.4)"
+  expect_rc 0
+
+  stage="$(mktemp -d "$T/rep2.XXXX")"
+  mkdir -p "$stage/$base/assets" "$stage/$base/docs"
+  make_fake_binary "$stage/$base/govbr-mcp" govbr-mcp 1.0.0-rc.4 rc4 SAME
+  printf 'doc novo\n' > "$stage/$base/README.md"
+  printf 'auto novo\n' > "$stage/$base/docs/automation.md"
+  printf '<svg/>\n' > "$stage/$base/assets/icon.svg"
+  tar -czf "$DIST/$base.tar.gz" -C "$stage" "$base"
+  (cd "$DIST" && sha256sum "$base.tar.gz" > "$base.tar.gz.sha256")
+  rm -rf -- "${stage:?}"
+
+  run install "$(arc 1.0.0-rc.4)" --replace
+  expect_rc 0
+  expect_no_out "já instalada (binário idêntico)"
+  grep -q -F "doc novo" "$ROOT/1.0.0-rc.4/README.md" || fail "--replace não atualizou README.md"
+  grep -q -F "auto novo" "$ROOT/1.0.0-rc.4/docs/automation.md" || fail "--replace não atualizou docs/automation.md"
+  end
+}
+
+case_subcommand_help() {
+  begin "doctor --help e rollback --help saem com 0"
+  new_env
+  run doctor --help
+  expect_rc 0
+  expect_out "Uso:"
+  run rollback --help
+  expect_rc 0
+  expect_out "Uso:"
+  end
+}
+
+case_rc3_vs_rc4_usage_detection() {
+  begin "detecção de --help funciona em RC3 (stderr, saída 2) e RC4 (stdout, saída 0)"
+  new_env
+  install_ver 1.0.0-rc.3 rc3 R3
+  run doctor
+  expect_rc 0
+  expect_out "não suportada por esta versão (orientação guiada)"
+  run client print --automate-cnis
+  expect_rc 1
+  expect_out "não suporta automação do navegador"
+
+  install_ver 1.0.0-rc.4 rc4 R4
+  run doctor
+  expect_rc 0
+  expect_out "automação do navegador: disponível (--automate-cnis)"
+  run client print --automate-cnis
+  expect_rc 0
+  expect_out '"args":["--automate-cnis"]'
+  end
+}
+
 TESTS=(
   case_clean_install
   case_reinstall_identical
@@ -920,6 +1088,13 @@ TESTS=(
   case_reinstall_switches_current_back
   case_uninstall_all_refuses_symlink
   case_relative_root_normalized
+  case_probe_server_multiline_nested
+  case_0644_runnable_hints
+  case_client_automate_timeout_hints
+  case_safe_root_and_unset_home
+  case_replace_same_binary_updates_docs
+  case_subcommand_help
+  case_rc3_vs_rc4_usage_detection
 )
 
 for t in "${TESTS[@]}"; do

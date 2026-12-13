@@ -19,17 +19,26 @@ enum PdfSource {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
+    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if matches!(
+        raw_args.as_slice(),
+        [arg] if matches!(arg.to_str(), Some("--help" | "-h"))
+    ) {
+        println!("{USAGE}");
+        return;
+    }
+
     let mut browse = false;
     let mut automate_cnis = false;
     let mut source: Option<PdfSource> = None;
-    let mut args = std::env::args_os().skip(1);
+    let mut args = raw_args.into_iter();
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--browse") if !browse => browse = true,
             Some("--automate-cnis") if !automate_cnis => automate_cnis = true,
-            // A value starting with "--" is another flag, not a path; use ./-- to name such a file.
+            // A value starting with "--" (or "-h") is a flag, not a path; use ./-- or ./-h to name such a file.
             Some("--cnis-pdf") if source.is_none() => match args.next() {
-                Some(path) if !path.as_encoded_bytes().starts_with(b"--") => {
+                Some(path) if !path.as_encoded_bytes().starts_with(b"--") && path != "-h" => {
                     source = Some(PdfSource::File(path.into()));
                 }
                 _ => usage(),
