@@ -26,7 +26,7 @@ use crate::consent::{SalaryConsent, Zenity};
 #[derive(Deserialize, JsonSchema, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Action {
-    /// Abre o Meu INSS na janela do govbr-mcp e avança até onde for possível.
+    /// Abre o Meu INSS numa janela própria do govbr-mcp, separada das abas do usuário, e avança até onde for possível.
     Start,
     /// Continua a partir da tela atual, depois de o usuário entrar ou conferir algo.
     Resume,
@@ -71,11 +71,11 @@ pub struct AutomationResult {
     pub status: Status,
     /// Última classe de tela observada nesta sessão.
     pub screen: Screen,
-    /// Situação do download nesta sessão.
+    /// Situação do download nesta sessão; em stop, na sessão encerrada.
     pub download: DownloadState,
     /// true somente se esta chamada clicou, digitou, abriu ou fechou algo no navegador.
     pub acted: bool,
-    /// Texto fixo em português, escolhido só pela situação. Nunca contém dados da página.
+    /// Texto fixo em português, escolhido só pela situação e pelo estado do download. Nunca contém dados da página.
     pub message: &'static str,
 }
 
@@ -103,7 +103,7 @@ pub enum Screen {
     Unknown,
 }
 
-/// Situação do download nesta sessão. É sticky: não volta a none depois de pedido.
+/// Situação do download na sessão atual; não volta a none dentro da mesma sessão. Em stop, mostra o que foi pedido na sessão encerrada. Uma nova sessão começa em none, mas uma opção já pedida desde que o govbr-mcp foi iniciado não é clicada de novo (download_already_requested).
 #[derive(Serialize, JsonSchema, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum DownloadState {
@@ -145,7 +145,7 @@ pub enum Status {
     DownloadObserved,
     /// Clicamos na opção, mas não vimos o download dentro do prazo.
     DownloadRequestedUnverified,
-    /// Um download já foi pedido nesta sessão. Nada foi clicado.
+    /// Um download já foi pedido nesta sessão, ou esta opção já foi pedida numa sessão anterior deste processo. Nada foi clicado.
     DownloadAlreadyRequested,
     /// Um controle necessário aparece mais de uma vez, ou mudou entre a checagem e o clique.
     AmbiguousControl,
@@ -161,7 +161,7 @@ pub enum Status {
     Failed,
     /// Automação encerrada. Repetir stop não faz nada.
     Stopped,
-    /// O cliente cancelou a chamada antes de terminar. A sessão continua como estava.
+    /// O cliente cancelou a chamada antes de terminar. A sessão continua como estava; action status mostra cancelled até outra chamada atualizar a situação.
     Cancelled,
 }
 
@@ -196,19 +196,19 @@ pub fn message(status: Status) -> &'static str {
             "O usuário não confirmou na janela local (respondeu Não, fechou a janela ou o tempo acabou). Nada foi clicado. Não pergunte de novo nem peça outra vez a opção com remunerações, a menos que o próprio usuário peça. Se ele quiser um extrato sem valores de salário, a opção é “Vínculos e contribuições”."
         }
         Status::SalaryConsentUnavailable => {
-            "Não foi possível abrir a confirmação local na tela do usuário (sem ambiente gráfico, sem Zenity ou falha do diálogo). Nada foi clicado: o govbr-mcp não clica na opção com remunerações sem essa confirmação. Se o usuário quiser esse extrato, ele mesmo pode clicar em “Vínculos, contribuições e remunerações” na janela aberta pelo govbr-mcp. Depois disso, não chame action download."
+            "Não foi possível abrir a confirmação local na tela do usuário (sem ambiente gráfico, sem Zenity ou falha do diálogo). Nada foi clicado: o govbr-mcp não clica na opção com remunerações sem essa confirmação. Se o usuário quiser esse extrato, ele mesmo pode clicar em “Vínculos, contribuições e remunerações” na janela aberta pelo govbr-mcp. Deixe a janela aberta até ele terminar e, depois disso, não chame action download."
         }
         Status::ChoiceNotReady => {
             "A tela de escolha do extrato não está aberta agora. Nada foi clicado. Chame cnis_automation com action resume para chegar até ela e, depois, action download."
         }
         Status::DownloadObserved => {
-            "O navegador informou um download depois do clique na opção escolhida. Isso não prova que o arquivo foi salvo, nem de onde veio, quem é o titular ou se é autêntico. Diga isso ao usuário. Se cnis_summary estiver disponível, ele pode ser usado como conferência opcional do PDF."
+            "O navegador informou um download depois do clique na opção escolhida. Isso não prova que o arquivo foi salvo, nem de onde veio, quem é o titular ou se é autêntico. Diga isso ao usuário. Se cnis_summary estiver disponível, ele pode ser usado como conferência opcional do PDF. Só chame action stop quando o usuário disser que já tem o PDF ou pedir para encerrar."
         }
         Status::DownloadRequestedUnverified => {
-            "O govbr-mcp clicou na opção escolhida, mas não viu o download acontecer. Isso não prova que falhou nem que deu certo. Peça ao usuário para conferir localmente, na lista de downloads do navegador ou na pasta de downloads, se o PDF chegou. Não diga que o download foi concluído. Não chame action download de novo nem use stop e start para tentar outra vez: o clique já foi feito. Se o PDF não estiver lá, o próprio usuário pode clicar na opção na janela aberta pelo govbr-mcp."
+            "O govbr-mcp clicou na opção escolhida, mas não viu o download acontecer. Isso não prova que falhou nem que deu certo. Peça ao usuário para conferir se o PDF chegou: na lista de downloads do navegador, na pasta de downloads ou na própria janela aberta pelo govbr-mcp, onde o PDF pode ter aberto num visualizador; nesse caso, ele salva o arquivo por ali. Não diga que o download foi concluído. Não chame action download de novo nem use stop e start para tentar outra vez: o clique já foi feito. Se o PDF não estiver em nenhum desses lugares, o próprio usuário pode clicar na opção na janela aberta pelo govbr-mcp. Deixe essa janela aberta: só chame action stop quando o usuário disser que já tem o PDF ou pedir para encerrar."
         }
         Status::DownloadAlreadyRequested => {
-            "Um download já foi pedido nesta sessão. Nada foi clicado de novo. Peça ao usuário para conferir localmente os downloads do navegador. Não peça outro download nem use stop e start para repetir o clique. Se o PDF não estiver lá, o próprio usuário pode clicar na opção na janela aberta pelo govbr-mcp."
+            "Um download já foi pedido nesta sessão, ou esta opção já foi pedida numa sessão anterior deste processo do govbr-mcp. Nada foi clicado de novo. Peça ao usuário para conferir os downloads do navegador e a janela aberta pelo govbr-mcp, onde o PDF pode ter aberto num visualizador. Não peça outro download nem use stop e start para repetir o clique. Se o PDF não estiver lá, o próprio usuário pode clicar na opção na janela aberta pelo govbr-mcp; deixe essa janela aberta até ele terminar."
         }
         Status::AmbiguousControl => {
             "Um controle necessário aparece mais de uma vez na página, ou mudou durante a verificação. O govbr-mcp não clicou nesse controle. Chame cnis_automation com action resume para ver a tela atual; se persistir, peça ao usuário para seguir manualmente na janela aberta pelo govbr-mcp."
@@ -229,11 +229,25 @@ pub fn message(status: Status) -> &'static str {
             "O navegador devolveu um erro inesperado. A sessão continua aberta. Chame cnis_automation com action resume para ver a tela atual; se o erro voltar, peça ao usuário para conferir o navegador e, se preciso, chame action stop e depois action start."
         }
         Status::Stopped => {
-            "A automação foi encerrada. O govbr-mcp pediu ao navegador para fechar a janela aberta por ele. Não abra uma nova sessão para repetir um download já pedido; chame action start só se o usuário pedir um novo extrato."
+            "A automação foi encerrada. O govbr-mcp pediu ao navegador para fechar a janela aberta por ele. Nenhum download foi pedido nesta sessão. Chame action start só se o usuário pedir para recomeçar."
         }
         Status::Cancelled => {
-            "A chamada foi cancelada antes de terminar, e o navegador pode ter mudado; nada foi fechado. Use action status para conferir o último estado conhecido, action resume para retomar da tela atual ou action stop para encerrar."
+            "A última chamada foi cancelada pelo cliente antes de terminar. Nenhum download foi pedido nesta sessão; o navegador pode ter mudado e nada foi fechado. Conte isso ao usuário. Para continuar, chame action resume para ver a tela atual; para encerrar, chame action stop."
         }
+    }
+}
+
+/// Mensagem da chamada: a de `message`, trocada quando a sessão encerrada ou cancelada já pediu um download.
+fn message_for(status: Status, download: DownloadState) -> &'static str {
+    let pedido = download != DownloadState::None;
+    match status {
+        Status::Stopped if pedido => {
+            "A automação foi encerrada. O govbr-mcp pediu ao navegador para fechar a janela aberta por ele. O campo download mostra o que foi pedido na sessão encerrada; isso não prova que o arquivo foi salvo. Não abra uma nova sessão para repetir esse download: o govbr-mcp não clica de novo numa opção já pedida. Chame action start só se o usuário pedir outro extrato."
+        }
+        Status::Cancelled if pedido => {
+            "A última chamada foi cancelada pelo cliente antes de terminar, depois de o govbr-mcp pedir o clique numa opção: o download pode ter acontecido ou não. Nada foi fechado. Peça ao usuário para conferir os downloads do navegador e a janela aberta pelo govbr-mcp. Não chame action download de novo nem use stop e start para repetir o clique."
+        }
+        _ => message(status),
     }
 }
 
@@ -394,15 +408,8 @@ impl<D: Driver> Engine<D> {
 
         let res = match p.action {
             Action::Status => unreachable!("Status handled before try_lock"),
-            Action::Stop => {
-                if let Some(mut session) = guard.take() {
-                    let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, session.driver.close()).await;
-                    drop(session);
-                    result(Status::Stopped, Screen::None, DownloadState::None, true)
-                } else {
-                    result(Status::Stopped, Screen::None, DownloadState::None, false)
-                }
-            }
+            // Stop grava a própria situação: o download da sessão encerrada continua visível em status.
+            Action::Stop => return self.handle_stop(&mut guard).await,
             Action::Start => self.handle_start(&mut guard).await,
             Action::Resume => self.handle_resume(&mut guard).await,
             Action::Download => {
@@ -414,13 +421,35 @@ impl<D: Driver> Engine<D> {
         res
     }
 
-    /// Resposta de uma chamada cancelada pelo cliente. Não mexe na sessão nem no navegador.
+    /// Registra o cancelamento para o próximo status. Não toca no navegador nem encerra a sessão.
     pub(crate) fn cancelled(&self) -> AutomationResult {
-        Snapshot {
-            status: Status::Cancelled,
-            ..*locked(&self.snapshot)
-        }
-        .result(false)
+        // Com o lock ocupado, outra chamada é dona da sessão e publica a situação dela: não sobrescrevemos.
+        let Ok(mut guard) = self.state.try_lock() else {
+            return Snapshot {
+                status: Status::Cancelled,
+                ..*locked(&self.snapshot)
+            }
+            .result(false);
+        };
+        let snap = match guard.as_mut() {
+            Some(session) => {
+                // Grava Cancelled na sessão: uma chamada que volte cedo sem finish_session republica Cancelled.
+                session.last_status = Status::Cancelled;
+                Snapshot {
+                    status: Status::Cancelled,
+                    screen: session.screen,
+                    download: session.download,
+                }
+            }
+            // Sem sessão (por exemplo, um stop cancelado no meio do fechamento): não reporta a tela antiga.
+            None => Snapshot {
+                status: Status::Cancelled,
+                screen: Screen::None,
+                download: locked(&self.snapshot).download,
+            },
+        };
+        *locked(&self.snapshot) = snap;
+        snap.result(false)
     }
 
     pub(crate) async fn shutdown(&self) {
@@ -466,6 +495,33 @@ impl<D: Driver> Engine<D> {
     /// Só usado quando a prova de que não houve clique existe (not_unique, untrusted_target ou origem errada).
     fn clear_latch(&self, choice: Choice) {
         locked(&self.downloads).retain(|(c, _)| *c != choice);
+    }
+
+    /// Fecha a aba e encerra a sessão. Grava a situação de parada, com o download da sessão encerrada.
+    async fn handle_stop(&self, slot: &mut Option<Session<D>>) -> AutomationResult {
+        let (download, acted) = match slot.take() {
+            Some(mut session) => {
+                let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, session.driver.close()).await;
+                let download = session.download;
+                drop(session);
+                (download, true)
+            }
+            None => {
+                // Sem sessão: repetir stop mantém o download da última parada, se houver.
+                let snap = *locked(&self.snapshot);
+                let download = match snap.status {
+                    Status::Stopped => snap.download,
+                    _ => DownloadState::None,
+                };
+                (download, false)
+            }
+        };
+        *locked(&self.snapshot) = Snapshot {
+            status: Status::Stopped,
+            screen: Screen::None,
+            download,
+        };
+        result(Status::Stopped, Screen::None, download, acted)
     }
 
     async fn handle_start(&self, slot: &mut Option<Session<D>>) -> AutomationResult {
@@ -1047,7 +1103,7 @@ fn result(
         screen,
         download,
         acted,
-        message: message(status),
+        message: message_for(status, download),
     }
 }
 
@@ -1076,7 +1132,7 @@ impl Automation {
         self.engine.handle(p).await
     }
 
-    /// Resposta para uma chamada que o cliente cancelou. Não toca no navegador nem encerra a sessão.
+    /// Registra o cancelamento para o próximo status. Não toca no navegador nem encerra a sessão.
     pub fn cancelled(&self) -> AutomationResult {
         self.engine.cancelled()
     }

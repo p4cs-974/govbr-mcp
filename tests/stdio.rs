@@ -1063,7 +1063,8 @@ fn login_json() -> Value {
         "step": "login",
         "url": "https://meu.inss.gov.br/#/login",
         "instruction": "Você abre https://meu.inss.gov.br/#/login numa aba sua, que o agente não controla, e entra com a conta gov.br. Não envie senha, código ou CPF ao agente.",
-        "expected_controls": ["Entrar com gov.br"],
+        "entry_controls": ["Entrar com gov.br"],
+        "expected_controls": ["Do que você precisa?"],
         "interruptions": [
             {
                 "when": "A conta gov.br pede o segundo fator, a verificação em duas etapas.",

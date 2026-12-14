@@ -263,14 +263,20 @@ async fn wire_shape_keeps_the_tool_and_adds_the_recovery_fields() {
             "{step} content is not JSON"
         );
 
-        if step == "search" {
-            assert_eq!(body["entry_controls"], json!([CNIS_LABEL, SEARCH_LABEL]));
-            assert_eq!(body["expected_controls"], json!(["Baixar Documento"]));
-        } else {
-            assert!(
+        match step {
+            "search" => {
+                assert_eq!(body["entry_controls"], json!([CNIS_LABEL, SEARCH_LABEL]));
+                assert_eq!(body["expected_controls"], json!(["Baixar Documento"]));
+            }
+            // The login button starts the step; the search box is what the user should see after it.
+            "login" => {
+                assert_eq!(body["entry_controls"], json!([SESSION_LABEL]));
+                assert_eq!(body["expected_controls"], json!([SEARCH_LABEL]));
+            }
+            _ => assert!(
                 body.get("entry_controls").is_none(),
                 "{step} has entry_controls"
-            );
+            ),
         }
         if step == "login" {
             let interruptions = body["interruptions"].as_array().unwrap();
@@ -371,6 +377,16 @@ async fn synthetic_screens_route_to_the_right_recovery() {
     client.cancel().await.unwrap();
 
     // Missing: one of three options is gone.
+    // Login: the entry button alone is not the expected screen; the search box confirms the step.
+    assert_eq!(classify(&login, &[]).0, Kind::Missing);
+    assert_eq!(classify(&login, &[SESSION_LABEL]).0, Kind::Missing);
+    let login_twice = [SESSION_LABEL, SESSION_LABEL, SEARCH_LABEL];
+    assert_eq!(classify(&login, &login_twice).0, Kind::Ambiguous);
+    assert_eq!(
+        classify(&login, &[SESSION_LABEL, SEARCH_LABEL]),
+        (Kind::Ready, String::new())
+    );
+
     let (kind, text) = classify(
         &select,
         &[
@@ -633,7 +649,8 @@ async fn step_wording_follows_the_contract() {
     let client = connect_with(&[], None).await;
     let login = guide(&client, "login").await;
     assert_eq!(login["url"], json!("https://meu.inss.gov.br/#/login"));
-    assert_eq!(login["expected_controls"], json!(["Entrar com gov.br"]));
+    assert_eq!(login["entry_controls"], json!(["Entrar com gov.br"]));
+    assert_eq!(login["expected_controls"], json!(["Do que você precisa?"]));
     let text = login["instruction"].as_str().unwrap();
     assert!(text.contains("aba sua"), "login: {text}");
     assert!(

@@ -1397,6 +1397,7 @@ fn e2e_shortcut_login_handoff_salary_gate_http_download_and_stop() {
     let stop = h.call_automation(json!({ "action": "stop" }));
     assert_eq!(stop["status"], "stopped");
     assert_eq!(stop["acted"], true);
+    assert_eq!(stop["download"], "observed");
 
     h.finish_and_assert_clean(&[]);
 }
@@ -1632,6 +1633,9 @@ fn e2e_client_cancel_mid_call_then_resume_succeeds() {
             .is_none(),
         "cancelled request {cancelled_id} should not emit a response"
     );
+
+    let cancelled = h.call_automation(json!({ "action": "status" }));
+    assert_eq!(cancelled["status"], "cancelled");
 
     h.server.state.lock().unwrap().delayed_phase = DelayedPhase::Choices;
     h.server

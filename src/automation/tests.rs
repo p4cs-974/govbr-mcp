@@ -9,7 +9,7 @@ use tokio::sync::oneshot;
 use super::scripts::{Destinations, Script, Target};
 use super::{
     Action, AutomationParams, AutomationResult, Choice, Confirm, DownloadState, DriveError, Driver,
-    Engine, Launch, RunOutput, Screen, Status, message,
+    Engine, Launch, RunOutput, Screen, Status, message, message_for,
 };
 use crate::consent::SalaryConsent;
 
@@ -1949,7 +1949,9 @@ fn unverified_requested_and_stopped_messages_never_tell_the_agent_to_retry() {
         let msg = message(status);
         assert!(msg.contains("stop e start"), "{status:?}: {msg}");
     }
-    assert!(message(Status::Stopped).contains("Não abra uma nova sessão"));
+    assert!(
+        message_for(Status::Stopped, DownloadState::Observed).contains("Não abra uma nova sessão")
+    );
 
     let every = [
         Status::DownloadRequestedUnverified,
@@ -2090,7 +2092,7 @@ async fn download_click_timeout_reports_acted_true_and_keeps_the_latch() {
 }
 
 #[tokio::test]
-async fn cancelled_result_is_cancelled_and_leaves_session_and_snapshot_alone() {
+async fn cancelled_result_is_cancelled_and_leaves_session_alone_but_shows_on_status() {
     let (engine, state) = make_engine();
     state.lock().unwrap().run_steps.push_back(obs_choices());
     assert_eq!(
@@ -2105,12 +2107,412 @@ async fn cancelled_result_is_cancelled_and_leaves_session_and_snapshot_alone() {
     assert!(!cancelled.acted);
     assert_eq!(cancelled.message, message(Status::Cancelled));
 
-    // Nothing was closed and the stored status is unchanged.
+    // The next status shows the cancel; nothing was closed.
     let status = engine.handle(params(Action::Status)).await;
-    assert_eq!(status.status, Status::ChoiceRequired);
+    assert_eq!(status.status, Status::Cancelled);
+    assert_eq!(status.screen, Screen::Choices);
+    assert_eq!(status.message, message(Status::Cancelled));
     let st = state.lock().unwrap();
     assert_eq!(st.closes, 0);
     assert_eq!(st.drops, 0);
+}
+
+/// U1: stop reports the closed session's download; repeats keep it; a new session starts clean
+/// but the same choice is not clicked again in this process.
+#[tokio::test]
+async fn stop_after_observed_download_reports_it_and_start_cannot_click_it_again() {
+    let (engine, state) = make_engine();
+    {
+        let mut st = state.lock().unwrap();
+        st.run_steps.push_back(obs_choices()); // start
+        st.run_steps.push_back(obs_choices()); // download: observe
+        st.run_steps.push_back(click_ok(Some(true)));
+        st.run_steps.push_back(obs_choices()); // start after stop
+    }
+    assert_eq!(
+        engine.handle(params(Action::Start)).await.status,
+        Status::ChoiceRequired
+    );
+    let dl = engine
+        .handle(download_params(Choice::VinculosContribuicoes, false))
+        .await;
+    assert_eq!(dl.status, Status::DownloadObserved);
+
+    let stop = engine.handle(params(Action::Stop)).await;
+    assert_eq!(stop.status, Status::Stopped);
+    assert_eq!(stop.screen, Screen::None);
+    assert_eq!(stop.download, DownloadState::Observed);
+    assert!(stop.acted);
+    assert_eq!(
+        stop.message,
+        message_for(Status::Stopped, DownloadState::Observed)
+    );
+    assert!(stop.message.contains("Não abra uma nova sessão"));
+
+    let status = engine.handle(params(Action::Status)).await;
+    assert_eq!(status.status, Status::Stopped);
+    assert_eq!(status.screen, Screen::None);
+    assert_eq!(status.download, DownloadState::Observed);
+
+    let repeat = engine.handle(params(Action::Stop)).await;
+    assert_eq!(repeat.status, Status::Stopped);
+    assert_eq!(repeat.download, DownloadState::Observed);
+    assert!(!repeat.acted);
+
+    let started = engine.handle(params(Action::Start)).await;
+    assert_eq!(started.status, Status::ChoiceRequired);
+    assert_eq!(started.download, DownloadState::None);
+
+    let again = engine
+        .handle(download_params(Choice::VinculosContribuicoes, false))
+        .await;
+    assert_eq!(again.status, Status::DownloadAlreadyRequested);
+    assert_eq!(again.download, DownloadState::Observed);
+    assert!(!again.acted);
+    assert!(again.message.contains("sessão anterior"));
+
+    let st = state.lock().unwrap();
+    assert_eq!(
+        click_choice_count(&st.runs, Choice::VinculosContribuicoes),
+        1
+    );
+    assert_eq!(st.closes, 1);
+}
+
+/// U2: stop after a click whose download was not seen reports requested_unverified.
+#[tokio::test]
+async fn stop_after_requested_unverified_download_reports_requested_unverified() {
+    let (engine, state) = make_engine();
+    {
+        let mut st = state.lock().unwrap();
+        st.run_steps.push_back(obs_choices());
+        st.run_steps.push_back(obs_choices());
+        st.run_steps.push_back(click_ok(Some(false)));
+    }
+    assert_eq!(
+        engine.handle(params(Action::Start)).await.status,
+        Status::ChoiceRequired
+    );
+    let dl = engine
+        .handle(download_params(Choice::VinculosContribuicoes, false))
+        .await;
+    assert_eq!(dl.status, Status::DownloadRequestedUnverified);
+
+    let stop = engine.handle(params(Action::Stop)).await;
+    assert_eq!(stop.status, Status::Stopped);
+    assert_eq!(stop.download, DownloadState::RequestedUnverified);
+    assert_eq!(
+        stop.message,
+        message_for(Status::Stopped, DownloadState::RequestedUnverified)
+    );
+}
+
+/// U3: stop with no download pedido keeps download none and the plain stopped message.
+#[tokio::test]
+async fn stop_without_any_download_keeps_download_none_and_plain_stopped_message() {
+    // start -> stop
+    let (engine, state) = make_engine();
+    state.lock().unwrap().run_steps.push_back(obs_sign_in());
+    assert_eq!(
+        engine.handle(params(Action::Start)).await.status,
+        Status::SignInRequired
+    );
+    let stop = engine.handle(params(Action::Stop)).await;
+    assert_eq!(stop.download, DownloadState::None);
+    assert_eq!(stop.message, message(Status::Stopped));
+    assert!(stop.message.contains("Nenhum download foi pedido"));
+    assert!(!stop.message.contains("repetir"));
+
+    // salary declined -> stop: nothing was clicked, so nothing was requested.
+    let (engine, state) = make_engine();
+    {
+        let mut st = state.lock().unwrap();
+        st.run_steps.push_back(obs_choices()); // start
+        st.run_steps.push_back(obs_choices()); // download: observe
+        st.confirm_steps
+            .push_back(answer_next(SalaryConsent::Declined));
+    }
+    assert_eq!(
+        engine.handle(params(Action::Start)).await.status,
+        Status::ChoiceRequired
+    );
+    let declined = engine
+        .handle(download_params(
+            Choice::VinculosContribuicoesRemuneracoes,
+            true,
+        ))
+        .await;
+    assert_eq!(declined.status, Status::SalaryConsentDeclined);
+    assert_eq!(declined.download, DownloadState::None);
+
+    let stop = engine.handle(params(Action::Stop)).await;
+    assert_eq!(stop.download, DownloadState::None);
+    assert_eq!(stop.message, message(Status::Stopped));
+    assert!(stop.message.contains("Nenhum download foi pedido"));
+    assert!(!stop.message.contains("repetir"));
+}
+
+/// U4: a cancel while the local confirmation is open is visible on the next status, closes nothing,
+/// and the next resume continues from the current screen.
+#[tokio::test]
+async fn cancel_is_visible_on_next_status_and_next_resume_continues() {
+    let (engine, state) = make_engine();
+    let (started_tx, started_rx) = oneshot::channel();
+    let (_gate_tx, gate_rx) = oneshot::channel();
+    {
+        let mut st = state.lock().unwrap();
+        st.run_steps.push_back(obs_choices()); // start
+        st.run_steps.push_back(obs_choices()); // salary download: observe
+        st.run_steps.push_back(obs_choices()); // resume after the cancel
+        st.confirm_steps.push_back(FakeConfirmStep {
+            answer: SalaryConsent::Approved,
+            started_tx: Some(started_tx),
+            gate_rx: Some(gate_rx),
+        });
+    }
+    assert_eq!(
+        engine.handle(params(Action::Start)).await.status,
+        Status::ChoiceRequired
+    );
+    {
+        let dl_fut = engine.handle(download_params(
+            Choice::VinculosContribuicoesRemuneracoes,
+            true,
+        ));
+        tokio::pin!(dl_fut);
+        tokio::select! {
+            _ = &mut dl_fut => panic!("download finished before the confirmation gate"),
+            _ = started_rx => {}
+        }
+        // Dropping dl_fut here simulates the client cancelling while the confirmation is open.
+    }
+
+    let cancelled = engine.cancelled();
+    assert_eq!(cancelled.status, Status::Cancelled);
+    assert_eq!(cancelled.screen, Screen::Choices);
+    assert_eq!(cancelled.download, DownloadState::None);
+    assert!(!cancelled.acted);
+    assert_eq!(cancelled.message, message(Status::Cancelled));
+
+    let status = engine.handle(params(Action::Status)).await;
+    assert_eq!(status.status, Status::Cancelled);
+    assert_eq!(status.screen, Screen::Choices);
+    assert_eq!(status.download, DownloadState::None);
+    assert_eq!(status.message, message(Status::Cancelled));
+
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(st.closes, 0);
+        assert_eq!(
+            click_choice_count(&st.runs, Choice::VinculosContribuicoesRemuneracoes),
+            0
+        );
+    }
+
+    let resumed = engine.handle(params(Action::Resume)).await;
+    assert_eq!(resumed.status, Status::ChoiceRequired);
+    assert_eq!(
+        engine.handle(params(Action::Status)).await.status,
+        Status::ChoiceRequired
+    );
+}
+
+/// A1: a cancel that lands while stop is still closing the tab (the session is already taken, the
+/// snapshot is still the pre-stop one) reports screen none, not the screen of the closed session.
+#[tokio::test]
+async fn cancel_during_stop_close_reports_no_screen() {
+    let (engine, state) = make_engine();
+    let (_gate_tx, gate_rx) = oneshot::channel();
+    {
+        let mut st = state.lock().unwrap();
+        st.run_steps.push_back(obs_choices());
+        st.close_gate = Some(gate_rx);
+    }
+    assert_eq!(
+        engine.handle(params(Action::Start)).await.status,
+        Status::ChoiceRequired
+    );
+
+    // The gated close holds stop open; the timeout drops it the way a client cancel would.
+    let stop = tokio::time::timeout(
+        Duration::from_millis(50),
+        engine.handle(params(Action::Stop)),
+    )
+    .await;
+    assert!(
+        stop.is_err(),
+        "stop must still be waiting on the gated close"
+    );
+    assert_eq!(state.lock().unwrap().closes, 1);
+
+    let cancelled = engine.cancelled();
+    assert_eq!(cancelled.status, Status::Cancelled);
+    assert_eq!(cancelled.screen, Screen::None);
+    assert_eq!(cancelled.download, DownloadState::None);
+    assert!(!cancelled.acted);
+    assert_eq!(cancelled.message, message(Status::Cancelled));
+
+    let status = engine.handle(params(Action::Status)).await;
+    assert_eq!(status.status, Status::Cancelled);
+    assert_eq!(status.screen, Screen::None);
+}
+
+/// U5: a cancel after the click was requested keeps the download; later calls never click again and
+/// a resume that returns early republishes Cancelled, not the status from before the click.
+#[tokio::test]
+async fn cancel_after_click_requested_keeps_the_download_and_never_clicks_twice() {
+    let (engine, state) = make_engine();
+    let (started_tx, started_rx) = oneshot::channel();
+    let (_gate_tx, gate_rx) = oneshot::channel();
+    {
+        let mut st = state.lock().unwrap();
+        st.run_steps.push_back(obs_choices()); // start
+        st.run_steps.push_back(obs_choices()); // download: observe
+        st.run_steps.push_back(FakeRunStep {
+            started_tx: Some(started_tx),
+            gate_rx: Some(gate_rx),
+            ..click_ok(Some(false))
+        });
+    }
+    assert_eq!(
+        engine.handle(params(Action::Start)).await.status,
+        Status::ChoiceRequired
+    );
+    {
+        let dl_fut = engine.handle(download_params(Choice::VinculosContribuicoes, false));
+        tokio::pin!(dl_fut);
+        tokio::select! {
+            _ = &mut dl_fut => panic!("download finished before the click gate"),
+            _ = started_rx => {}
+        }
+        // Dropping dl_fut here simulates the client cancelling while the click is in flight.
+    }
+
+    let cancelled = engine.cancelled();
+    assert_eq!(cancelled.status, Status::Cancelled);
+    assert_eq!(cancelled.screen, Screen::Choices);
+    assert_eq!(cancelled.download, DownloadState::RequestedUnverified);
+    assert!(!cancelled.acted);
+    assert_eq!(
+        cancelled.message,
+        message_for(Status::Cancelled, DownloadState::RequestedUnverified)
+    );
+    assert!(cancelled.message.contains("pode ter acontecido"));
+
+    let status = engine.handle(params(Action::Status)).await;
+    assert_eq!(status.status, Status::Cancelled);
+    assert_eq!(status.download, DownloadState::RequestedUnverified);
+
+    let again = engine
+        .handle(download_params(Choice::VinculosContribuicoes, false))
+        .await;
+    assert_eq!(again.status, Status::DownloadAlreadyRequested);
+    assert_eq!(again.download, DownloadState::RequestedUnverified);
+    assert!(!again.acted);
+
+    // The early return in resume must not bring back the status from before the click.
+    let resume = engine.handle(params(Action::Resume)).await;
+    assert_eq!(resume.status, Status::DownloadAlreadyRequested);
+    assert_eq!(resume.download, DownloadState::RequestedUnverified);
+    assert!(!resume.acted);
+    let after = engine.handle(params(Action::Status)).await;
+    assert_eq!(after.status, Status::Cancelled);
+
+    let st = state.lock().unwrap();
+    assert_eq!(
+        click_choice_count(&st.runs, Choice::VinculosContribuicoes),
+        1
+    );
+}
+
+/// U6: a cancel that arrives while another call holds the session lock answers Cancelled but must not
+/// overwrite the state that the other call publishes.
+#[tokio::test]
+async fn cancelled_while_another_call_holds_the_lock_does_not_overwrite_its_state() {
+    let (engine, state) = make_engine();
+    let (started_tx, started_rx) = oneshot::channel();
+    let (gate_tx, gate_rx) = oneshot::channel();
+    {
+        let mut st = state.lock().unwrap();
+        st.run_steps.push_back(obs_choices()); // start
+        st.run_steps.push_back(FakeRunStep {
+            started_tx: Some(started_tx),
+            gate_rx: Some(gate_rx),
+            ..obs_choices()
+        }); // resume, blocked while it holds the lock
+    }
+    assert_eq!(
+        engine.handle(params(Action::Start)).await.status,
+        Status::ChoiceRequired
+    );
+
+    let engine_bg = engine.clone();
+    let bg_fut = tokio::spawn(async move { engine_bg.handle(params(Action::Resume)).await });
+    started_rx.await.unwrap();
+
+    let during = engine.cancelled();
+    assert_eq!(during.status, Status::Cancelled);
+    assert_eq!(during.screen, Screen::Choices);
+    assert_eq!(during.download, DownloadState::None);
+    assert!(!during.acted);
+
+    let status = engine.handle(params(Action::Status)).await;
+    assert_eq!(status.status, Status::ChoiceRequired);
+
+    let _ = gate_tx.send(());
+    let bg_res = bg_fut.await.unwrap();
+    assert_eq!(bg_res.status, Status::ChoiceRequired);
+
+    let after = engine.handle(params(Action::Status)).await;
+    assert_eq!(after.status, Status::ChoiceRequired);
+    assert_ne!(after.status, Status::Cancelled);
+}
+
+/// U7: the new texts name the viewer window and the earlier session, and no message mentions a keyboard shortcut.
+#[test]
+fn new_download_texts_name_the_viewer_window_and_never_mention_shortcuts() {
+    let requested = message(Status::DownloadRequestedUnverified);
+    assert!(requested.contains("visualizador"));
+    assert!(requested.contains("Deixe essa janela aberta"));
+    assert!(message(Status::DownloadAlreadyRequested).contains("sessão anterior"));
+    assert!(message(Status::DownloadObserved).contains("Só chame action stop"));
+    assert!(
+        message(Status::SalaryConsentUnavailable)
+            .contains("Deixe a janela aberta até ele terminar")
+    );
+
+    let every = [
+        Status::NotStarted,
+        Status::BrowserUnavailable,
+        Status::Busy,
+        Status::InvalidRequest,
+        Status::SignInRequired,
+        Status::SessionExpired,
+        Status::ChoiceRequired,
+        Status::SalaryConfirmationRequired,
+        Status::SalaryConsentDeclined,
+        Status::SalaryConsentUnavailable,
+        Status::ChoiceNotReady,
+        Status::DownloadObserved,
+        Status::DownloadRequestedUnverified,
+        Status::DownloadAlreadyRequested,
+        Status::AmbiguousControl,
+        Status::UnrecognizedScreen,
+        Status::UntrustedOrigin,
+        Status::TabLost,
+        Status::TimedOut,
+        Status::Failed,
+        Status::Stopped,
+        Status::Cancelled,
+    ];
+    let mut texts: Vec<&str> = every.iter().map(|s| message(*s)).collect();
+    for download in [DownloadState::RequestedUnverified, DownloadState::Observed] {
+        texts.push(message_for(Status::Stopped, download));
+        texts.push(message_for(Status::Cancelled, download));
+    }
+    for text in texts {
+        assert!(!text.contains("Ctrl"), "shortcut mention in: {text}");
+    }
 }
 
 #[test]
@@ -2121,7 +2523,11 @@ fn cancelled_and_stopped_wire_names_and_messages() {
     );
     assert!(message(Status::Stopped).contains("pediu ao navegador para fechar a janela"));
     assert!(!message(Status::Stopped).contains("foi fechada"));
-    assert!(message(Status::Stopped).contains("Não abra uma nova sessão"));
+    assert!(message(Status::Stopped).contains("Nenhum download foi pedido"));
+    assert!(!message(Status::Stopped).contains("repetir"));
+    assert!(
+        message_for(Status::Stopped, DownloadState::Observed).contains("Não abra uma nova sessão")
+    );
 }
 
 #[tokio::test]

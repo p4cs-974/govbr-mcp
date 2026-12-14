@@ -38,7 +38,9 @@ while IFS= read -r line; do
           esac
           ;;
         *'"name":"execute"'*)
-          printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" '{"content":[{"type":"text","text":"tab: 1\n\nGOVBR:{\"o\":\"sign_in\"}"}],"isError":false}'
+          reply='{"content":[{"type":"text","text":"tab: 1\n\nGOVBR:{\"o\":\"sign_in\"}"}],"isError":false}'
+          if [ -f "$d/execute.result" ]; then IFS= read -r reply < "$d/execute.result"; fi
+          printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$reply"
           ;;
       esac
       ;;
@@ -98,6 +100,11 @@ impl FakeBrowseRig {
             std::fs::set_permissions(&browse_path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         Self { bin_dir, state_dir }
+    }
+
+    /// Makes the fake browse answer every `execute` with this JSON-RPC `result` (default: sign_in).
+    fn script_execute(&self, result: &str) {
+        std::fs::write(self.state_dir.join("execute.result"), format!("{result}\n")).unwrap();
     }
 
     fn rpc_calls(&self) -> Vec<Value> {
@@ -330,6 +337,10 @@ fn without_automate_flag_hides_and_refuses_cnis_automation() {
             !guide_desc.contains("cnis_automation"),
             "{args:?} guide_cnis leaked cnis_automation: {guide_desc}"
         );
+        assert!(
+            guide_desc.contains("primeira pessoa"),
+            "{args:?} guide_cnis lacks the first-person voice rule: {guide_desc}"
+        );
 
         wire.assert_tool_missing("cnis_automation", json!({ "action": "status" }));
         let (code, _) = wire.finish();
@@ -385,12 +396,18 @@ fn with_automate_flag_exposes_tool_and_instructions_in_all_combos() {
             "action download",
             "action stop",
             "guide_cnis",
+            "janela própria do govbr-mcp",
+            "Se uma chamada for cancelada, action status mostra cancelled",
         ] {
             assert!(
                 instructions.contains(required),
                 "{args:?} instructions missing {required:?}: {instructions}"
             );
         }
+        assert!(
+            !instructions.contains("Ao terminar ou interromper, chame action stop."),
+            "{args:?} instructions kept the old stop rule: {instructions}"
+        );
 
         let tools = wire.tools();
         let mut names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
@@ -402,6 +419,10 @@ fn with_automate_flag_exposes_tool_and_instructions_in_all_combos() {
         assert!(
             guide_desc.contains("Prefira cnis_automation"),
             "{args:?} guide_cnis description does not prefer cnis_automation: {guide_desc}"
+        );
+        assert!(
+            guide_desc.contains("primeira pessoa"),
+            "{args:?} guide_cnis lacks the first-person voice rule: {guide_desc}"
         );
 
         let auto_tool = tools
@@ -416,6 +437,15 @@ fn with_automate_flag_exposes_tool_and_instructions_in_all_combos() {
         assert!(
             auto_desc.contains("action stop"),
             "{args:?} cnis_automation description missing action stop: {auto_desc}"
+        );
+        assert!(
+            auto_desc.contains("separada das abas do usuário"),
+            "{args:?} cnis_automation description lacks the window sentence: {auto_desc}"
+        );
+        assert!(
+            auto_desc
+                .contains("Chame action stop quando o usuário tiver o PDF ou pedir para encerrar"),
+            "{args:?} cnis_automation description lacks the stop rule: {auto_desc}"
         );
         assert!(
             auto_desc.contains("180 s"),
@@ -642,6 +672,176 @@ fn salary_download_without_a_session_never_spawns_zenity() {
     assert_eq!(code, Some(0));
     assert!(!log.exists(), "zenity was spawned without a session");
     assert!(rig.tool_calls("tabs", "new").is_empty());
+}
+
+/// The fake browse's observation of the choices screen: the three CNIS options are each present once.
+const PORTAL_CHOICES_RESULT: &str = r#"{"content":[{"type":"text","text":"tab: 1\n\nGOVBR:{\"o\":\"portal\",\"c\":{\"entrar\":0,\"shortcut\":0,\"search\":0,\"baixar\":0,\"vc\":1,\"vcr\":1,\"ano\":1}}"}],"isError":false}"#;
+
+/// Reads whatever stdout arrives within `limit` into `seen`, so no line is lost to a later wait.
+fn collect(wire: &Wire, seen: &mut Vec<Value>, limit: Duration) {
+    let deadline = Instant::now() + limit;
+    while let Ok(line) = wire
+        .lines
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+    {
+        seen.push(serde_json::from_str(&line).expect("stdout line is JSON"));
+    }
+}
+
+/// Waits for the reply to request `id`, recording every other line in `seen`.
+fn read_reply(wire: &Wire, seen: &mut Vec<Value>, id: u64) -> Value {
+    let deadline = Instant::now() + REPLY;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let line = wire
+            .lines
+            .recv_timeout(left)
+            .unwrap_or_else(|_| panic!("no reply to request {id}"));
+        let msg: Value = serde_json::from_str(&line).expect("stdout line is JSON");
+        let hit = msg["id"] == json!(id);
+        seen.push(msg.clone());
+        if hit {
+            return msg;
+        }
+    }
+}
+
+/// Sends `cnis_automation` with these arguments and returns its structured result.
+fn automation_call(wire: &mut Wire, seen: &mut Vec<Value>, arguments: Value) -> Value {
+    let id = wire.next_id;
+    wire.next_id += 1;
+    wire.send(json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "tools/call",
+        "params": { "name": "cnis_automation", "arguments": arguments }
+    }));
+    let reply = read_reply(wire, seen, id);
+    assert!(
+        reply.get("error").is_none() && reply["result"]["isError"] != json!(true),
+        "{arguments} failed: {reply}"
+    );
+    reply["result"]["structuredContent"].clone()
+}
+
+/// The pid the fake zenity wrote once its line is complete; None while it has not started.
+fn zenity_pid(marker: &Path) -> Option<u32> {
+    let raw = std::fs::read_to_string(marker).ok()?;
+    raw.strip_suffix('\n')?.trim().parse().ok()
+}
+
+/// A process that has exited counts as gone, even while its zombie waits to be reaped.
+fn pid_alive(pid: u32) -> bool {
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    // The state letter follows the last ')' of the command name.
+    let state = stat.rsplit(')').next().unwrap_or_default().trim_start();
+    !matches!(state.chars().next(), None | Some('Z') | Some('X'))
+}
+
+/// S1: a client cancel while the local zenity question is open. The request gets no reply, the
+/// zenity process is gone, status shows cancelled on the choices screen, and stop closes cleanly.
+#[test]
+fn client_cancel_during_salary_confirmation_kills_zenity_and_status_shows_cancelled() {
+    let rig = FakeBrowseRig::new("cancel-salary-zenity", true);
+    rig.script_execute(PORTAL_CHOICES_RESULT);
+    let marker = rig.state_dir.join("zenity.pid");
+    // Writes its own pid, then becomes sleep, so the pid in the marker is the sleeping process.
+    // PATH is reset because the rig's PATH holds only the fake browse directory.
+    let zenity = rig.bin_dir.join("zenity");
+    let body = format!(
+        "#!/bin/sh\nPATH=/usr/bin:/bin\nprintf '%s\\n' \"$$\" > '{}'\nexec sleep 60\n",
+        marker.display()
+    );
+    std::fs::write(&zenity, body).unwrap();
+    std::fs::set_permissions(&zenity, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut wire = Wire::spawn(
+        &["--automate-cnis"],
+        Some(&rig),
+        &[("BROADWAY_DISPLAY", ":3")],
+    );
+    wire.initialize();
+
+    let mut seen = Vec::new();
+    let start = automation_call(&mut wire, &mut seen, json!({ "action": "start" }));
+    assert_eq!(start["status"], "choice_required");
+    assert_eq!(start["screen"], "choices");
+
+    let cancelled_id = wire.next_id;
+    wire.next_id += 1;
+    wire.send(json!({
+        "jsonrpc": "2.0",
+        "id": cancelled_id,
+        "method": "tools/call",
+        "params": {
+            "name": "cnis_automation",
+            "arguments": {
+                "action": "download",
+                "choice": "vinculos_contribuicoes_remuneracoes",
+                "salary_confirmed": true
+            }
+        }
+    }));
+
+    let deadline = Instant::now() + REPLY;
+    let pid = loop {
+        if let Some(pid) = zenity_pid(&marker) {
+            break pid;
+        }
+        assert!(Instant::now() < deadline, "fake zenity never started");
+        collect(&wire, &mut seen, Duration::from_millis(20));
+    };
+    assert!(pid_alive(pid), "zenity pid {pid} should be running");
+
+    wire.send(json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/cancelled",
+        "params": { "requestId": cancelled_id, "reason": "test cancel" }
+    }));
+    collect(&wire, &mut seen, Duration::from_millis(1500));
+    assert!(
+        seen.iter().all(|m| m["id"] != json!(cancelled_id)),
+        "the cancelled request got a reply: {seen:?}"
+    );
+
+    let status_id = wire.next_id;
+    wire.next_id += 1;
+    wire.send(json!({
+        "jsonrpc": "2.0",
+        "id": status_id,
+        "method": "tools/call",
+        "params": { "name": "cnis_automation", "arguments": { "action": "status" } }
+    }));
+    let status = read_reply(&wire, &mut seen, status_id)["result"]["structuredContent"].clone();
+    assert_eq!(status["status"], "cancelled");
+    assert_eq!(status["screen"], "choices");
+    assert_eq!(status["download"], "none");
+    assert_eq!(status["acted"], false);
+
+    let deadline = Instant::now() + REPLY;
+    while pid_alive(pid) {
+        assert!(
+            Instant::now() < deadline,
+            "zenity pid {pid} still alive after the cancel"
+        );
+        collect(&wire, &mut seen, Duration::from_millis(20));
+    }
+
+    let stop = automation_call(&mut wire, &mut seen, json!({ "action": "stop" }));
+    assert_eq!(stop["status"], "stopped");
+    assert_eq!(stop["download"], "none");
+    assert_eq!(stop["acted"], true);
+
+    collect(&wire, &mut seen, Duration::from_millis(200));
+    assert!(
+        seen.iter().all(|m| m["id"] != json!(cancelled_id)),
+        "a reply to the cancelled request appeared later: {seen:?}"
+    );
+    let (code, _) = wire.finish();
+    assert_eq!(code, Some(0));
+    assert_eq!(rig.tool_calls("tabs", "close").len(), 1);
 }
 
 #[test]

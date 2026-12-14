@@ -43,7 +43,7 @@ pub struct StepGuide {
     /// Basta um destes rótulos para começar a etapa.
     #[serde(skip_serializing_if = "is_empty_list")]
     pub entry_controls: &'static [&'static str],
-    /// Rótulos que o usuário deve encontrar na tela, em qualquer ordem.
+    /// Rótulos que o usuário deve encontrar na tela para concluir a etapa, em qualquer ordem.
     pub expected_controls: &'static [&'static str],
     /// Telas que podem surgir no meio da etapa.
     #[serde(skip_serializing_if = "is_empty_list")]
@@ -67,8 +67,8 @@ pub const RECIPE: [StepGuide; 5] = [
         step: CnisStep::Login,
         url: Some(LOGIN_URL),
         instruction: "Você abre https://meu.inss.gov.br/#/login numa aba sua, que o agente não controla, e entra com a conta gov.br. Não envie senha, código ou CPF ao agente.",
-        entry_controls: &[],
-        expected_controls: &["Entrar com gov.br"],
+        entry_controls: &["Entrar com gov.br"],
+        expected_controls: &["Do que você precisa?"],
         interruptions: &[
             Interruption {
                 when: "A conta gov.br pede o segundo fator, a verificação em duas etapas.",
@@ -185,6 +185,17 @@ mod tests {
     fn only_login_carries_the_official_url() {
         assert_eq!(guide(CnisStep::Login).url, Some(LOGIN_URL));
         assert!(RECIPE[1..].iter().all(|g| g.url.is_none()));
+    }
+
+    #[test]
+    fn login_step_goes_entry_control_then_expected_control_then_confirm() {
+        let login = guide(CnisStep::Login);
+        assert_eq!(login.entry_controls, &["Entrar com gov.br"]);
+        assert_eq!(login.expected_controls, &["Do que você precisa?"]);
+        assert_eq!(
+            login.confirm,
+            Some("Você entrou e vê o campo Do que você precisa?")
+        );
     }
 
     #[test]
