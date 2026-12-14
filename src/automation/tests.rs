@@ -102,6 +102,7 @@ struct FakeState {
     launch_results: VecDeque<Result<(), DriveError>>,
     open_results: VecDeque<Result<(), DriveError>>,
     open_blocks: VecDeque<FakeOpenBlock>,
+    launch_blocks: VecDeque<FakeOpenBlock>,
     run_steps: VecDeque<FakeRunStep>,
     confirm_steps: VecDeque<FakeConfirmStep>,
     close_gate: Option<oneshot::Receiver<()>>,
@@ -196,9 +197,19 @@ fn make_engine() -> (Engine<FakeDriver>, Arc<StdMutex<FakeState>>) {
     let launch: Launch<FakeDriver> = Arc::new(move || {
         let st = Arc::clone(&st);
         Box::pin(async move {
-            let mut guard = st.lock().unwrap();
-            guard.launches += 1;
-            match guard.launch_results.pop_front().unwrap_or(Ok(())) {
+            let (res, block) = {
+                let mut guard = st.lock().unwrap();
+                guard.launches += 1;
+                (
+                    guard.launch_results.pop_front().unwrap_or(Ok(())),
+                    guard.launch_blocks.pop_front(),
+                )
+            };
+            if let Some(block) = block {
+                let _ = block.started_tx.send(());
+                let _ = block.gate_rx.await;
+            }
+            match res {
                 Ok(()) => Ok(FakeDriver {
                     state: Arc::clone(&st),
                 }),
@@ -2355,6 +2366,120 @@ async fn cancel_during_stop_close_reports_no_screen() {
     let status = engine.handle(params(Action::Status)).await;
     assert_eq!(status.status, Status::Cancelled);
     assert_eq!(status.screen, Screen::None);
+}
+
+/// B1: a repeat stop after a stop cancelled during its close still reports the download requested
+/// before it, with the warning variant of the stopped message.
+#[tokio::test]
+async fn repeat_stop_after_cancelled_stop_keeps_requested_unverified_download() {
+    let (engine, state) = make_engine();
+    let (_gate_tx, gate_rx) = oneshot::channel();
+    {
+        let mut st = state.lock().unwrap();
+        st.run_steps.push_back(obs_choices()); // start
+        st.run_steps.push_back(obs_choices()); // download: observe
+        st.run_steps.push_back(click_ok(Some(false)));
+    }
+    assert_eq!(
+        engine.handle(params(Action::Start)).await.status,
+        Status::ChoiceRequired
+    );
+    let dl = engine
+        .handle(download_params(Choice::VinculosContribuicoes, false))
+        .await;
+    assert_eq!(dl.status, Status::DownloadRequestedUnverified);
+    state.lock().unwrap().close_gate = Some(gate_rx);
+
+    // The gated close holds stop open; the timeout drops it the way a client cancel would.
+    let stop = tokio::time::timeout(
+        Duration::from_millis(50),
+        engine.handle(params(Action::Stop)),
+    )
+    .await;
+    assert!(
+        stop.is_err(),
+        "stop must still be waiting on the gated close"
+    );
+    assert_eq!(state.lock().unwrap().closes, 1);
+
+    let cancelled = engine.cancelled();
+    assert_eq!(cancelled.status, Status::Cancelled);
+    assert_eq!(cancelled.screen, Screen::None);
+    assert_eq!(cancelled.download, DownloadState::RequestedUnverified);
+    assert!(!cancelled.acted);
+
+    let repeat = engine.handle(params(Action::Stop)).await;
+    assert_eq!(repeat.status, Status::Stopped);
+    assert_eq!(repeat.screen, Screen::None);
+    assert_eq!(repeat.download, DownloadState::RequestedUnverified);
+    assert!(!repeat.acted);
+    assert_eq!(
+        repeat.message,
+        message_for(Status::Stopped, DownloadState::RequestedUnverified)
+    );
+    assert!(repeat.message.contains("não prova que o arquivo foi salvo"));
+}
+
+/// B1: a repeat stop after a start cancelled during launch (before any session is stored) still
+/// reports the observed download of the last session.
+#[tokio::test]
+async fn repeat_stop_after_cancelled_start_during_launch_keeps_observed_download() {
+    let (engine, state) = make_engine();
+    let (started_tx, started_rx) = oneshot::channel();
+    // Kept alive so the blocked launch waits instead of finishing; the cancel drops it with the call.
+    let (_gate_tx, gate_rx) = oneshot::channel::<()>();
+    {
+        let mut st = state.lock().unwrap();
+        st.run_steps.push_back(obs_choices()); // start
+        st.run_steps.push_back(obs_choices()); // download: observe
+        st.run_steps.push_back(click_ok(Some(true)));
+    }
+    assert_eq!(
+        engine.handle(params(Action::Start)).await.status,
+        Status::ChoiceRequired
+    );
+    let dl = engine
+        .handle(download_params(Choice::VinculosContribuicoes, false))
+        .await;
+    assert_eq!(dl.status, Status::DownloadObserved);
+    let stop = engine.handle(params(Action::Stop)).await;
+    assert_eq!(stop.download, DownloadState::Observed);
+
+    state
+        .lock()
+        .unwrap()
+        .launch_blocks
+        .push_back(FakeOpenBlock {
+            started_tx,
+            gate_rx,
+        });
+    {
+        let start_fut = engine.handle(params(Action::Start));
+        tokio::pin!(start_fut);
+        tokio::select! {
+            _ = &mut start_fut => panic!("start finished before launch was gated"),
+            _ = started_rx => {}
+        }
+        // Dropping start_fut cancels the call during launch, before the session is stored.
+    }
+    assert_eq!(state.lock().unwrap().launches, 2);
+
+    let cancelled = engine.cancelled();
+    assert_eq!(cancelled.status, Status::Cancelled);
+    assert_eq!(cancelled.screen, Screen::None);
+    assert_eq!(cancelled.download, DownloadState::Observed);
+    assert!(!cancelled.acted);
+
+    let repeat = engine.handle(params(Action::Stop)).await;
+    assert_eq!(repeat.status, Status::Stopped);
+    assert_eq!(repeat.screen, Screen::None);
+    assert_eq!(repeat.download, DownloadState::Observed);
+    assert!(!repeat.acted);
+    assert_eq!(
+        repeat.message,
+        message_for(Status::Stopped, DownloadState::Observed)
+    );
+    assert_eq!(state.lock().unwrap().closes, 1);
 }
 
 /// U5: a cancel after the click was requested keeps the download; later calls never click again and

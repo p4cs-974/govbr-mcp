@@ -507,13 +507,9 @@ impl<D: Driver> Engine<D> {
                 (download, true)
             }
             None => {
-                // Sem sessão: repetir stop mantém o download da última parada, se houver.
-                let snap = *locked(&self.snapshot);
-                let download = match snap.status {
-                    Status::Stopped => snap.download,
-                    _ => DownloadState::None,
-                };
-                (download, false)
+                // Sem sessão, o snapshot só traz o download da última sessão: stop e cancelamento sem
+                // sessão o preservam; TabLost e shutdown o zeram.
+                (locked(&self.snapshot).download, false)
             }
         };
         *locked(&self.snapshot) = Snapshot {
