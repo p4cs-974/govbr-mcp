@@ -28,6 +28,7 @@ const CANARIES: &[&str] = &[
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PortalMode {
     ShortcutHome,
+    LiveCnisRender,
     SearchHome,
     UnverifiedChoice,
     DuplicateBaixar,
@@ -442,6 +443,50 @@ fn handle_portal_host(
     };
 
     match path {
+        "/" | "/home" if mode == PortalMode::LiveCnisRender && authenticated => {
+            state.lock().unwrap().home_hits += 1;
+            let body = portal_html(
+                "Meu INSS",
+                r##"<main>
+  <div role="button" tabindex="0" onclick="location.hash = '#/extrato-previdenciario'">
+    <div>Extrato de Contribuições (CNIS)</div>
+  </div>
+</main>
+<template id="cnis">
+  <nav><span aria-current="page">Extrato de Contribuições (CNIS)</span></nav>
+  <header><h2 id="cnis-title" tabindex="-1">Extrato de Contribuições (CNIS)</h2></header>
+</template>
+<template id="baixar">
+  <button class="br-button" type="button">Baixar Documento</button>
+</template>
+<div role="dialog" hidden>
+  <button type="button"></button>
+  <div role="button" onclick="location.href = '/download-http.pdf?canary=CANARY_QUERY_123'">
+    <label>Vínculos e contribuições</label>
+  </div>
+  <div role="button"><label>Vínculos, contribuições e remunerações</label></div>
+  <div role="button"><label>Contribuições por Ano Civil (a partir de 11/2019)</label></div>
+</div>
+<script>
+  const main = document.querySelector('main');
+  const dialog = document.querySelector('[role="dialog"]');
+  window.addEventListener('hashchange', () => {
+    main.replaceChildren(document.querySelector('#cnis').content.cloneNode(true));
+    // Baixar renders after the 1.5 s post-click settle, as on the live cold load; the observe deadline still covers it.
+    setTimeout(() => {
+      const baixar = document.querySelector('#baixar').content.firstElementChild.cloneNode(true);
+      baixar.addEventListener('click', () => {
+        fetch('/baixar-hit', {method: 'POST'});
+        main.setAttribute('aria-hidden', 'true');
+        dialog.hidden = false;
+      });
+      main.append(baixar);
+    }, 3000);
+  });
+</script>"##,
+            );
+            write_html(stream, &body);
+        }
         "/" => match mode {
             PortalMode::LandingShortcutAndEntrar => {
                 if authenticated {
@@ -475,7 +520,7 @@ fn handle_portal_host(
             | PortalMode::UntrustedFormAction => {
                 render_choices_page(stream, mode, port, evil_port, test_pid, slow);
             }
-            PortalMode::ShortcutHome => {
+            PortalMode::ShortcutHome | PortalMode::LiveCnisRender => {
                 if !authenticated {
                     let loc = format!("http://localhost:{port}/signin?canary=CANARY_QUERY_123");
                     write_response(
@@ -1434,6 +1479,40 @@ fn e2e_salary_consent_decline_clicks_nothing() {
 
     let stop = h.call_automation(json!({ "action": "stop" }));
     assert_eq!(stop["status"], "stopped");
+    h.finish_and_assert_clean(&[]);
+}
+
+#[test]
+#[ignore = "real Browse E2E; run with --features e2e-portal --test automation_e2e -- --ignored --test-threads=1"]
+fn e2e_resume_reaches_cnis_dialog_after_live_render_order() {
+    let mut h = E2eHarness::new(PortalMode::LiveCnisRender, false, None);
+
+    let start = h.call_automation(json!({ "action": "start" }));
+    assert_eq!(start["status"], "sign_in_required");
+    h.server.state.lock().unwrap().authenticated = true;
+    h.server
+        .wait_until("sign-in page redirects to /home", |st| st.home_hits > 0);
+
+    let resume = h.call_automation(json!({ "action": "resume" }));
+    assert_eq!(resume["status"], "choice_required", "{resume}");
+    assert_eq!(resume["screen"], "choices");
+    h.server
+        .wait_until("Baixar click reaches portal", |st| st.baixar_clicks > 0);
+    assert_eq!(h.server.state.lock().unwrap().baixar_clicks, 1);
+
+    let dl = h.call_automation(json!({
+        "action": "download",
+        "choice": "vinculos_contribuicoes"
+    }));
+    assert_eq!(dl["status"], "download_observed");
+    assert_eq!(dl["download"], "observed");
+    assert_eq!(dl["acted"], true);
+    assert_eq!(h.server.state.lock().unwrap().download_requests, 1);
+
+    let stop = h.call_automation(json!({ "action": "stop" }));
+    assert_eq!(stop["status"], "stopped");
+    assert_eq!(stop["acted"], true);
+
     h.finish_and_assert_clean(&[]);
 }
 
