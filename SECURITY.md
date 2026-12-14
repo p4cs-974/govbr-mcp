@@ -2,7 +2,7 @@
 
 ## Versões suportadas
 
-Hoje a única versão em avaliação é a **1.0.0-rc.4**: candidata local e ainda não publicada. As 1.0.0-rc.1, 1.0.0-rc.2 e 1.0.0-rc.3, também locais e não publicadas, foram substituídas por ela. Nenhuma versão publicada recebe correções ainda.
+Hoje a única versão em avaliação é a **1.0.0-rc.5**: candidata local e ainda não publicada. As 1.0.0-rc.1, 1.0.0-rc.2, 1.0.0-rc.3 e 1.0.0-rc.4, também locais e não publicadas, foram substituídas por ela. Nenhuma versão publicada recebe correções ainda.
 
 ## Como relatar uma vulnerabilidade
 
@@ -15,7 +15,7 @@ O mantenedor ainda não confirmou se o relato privado está ativo no repositóri
 
 ## O que incluir no relato
 
-- A versão (`1.0.0-rc.4`), o sistema e as opções com que o servidor foi iniciado (`--browse`, `--automate-cnis`, `--cnis-pdf` ou `--pick-cnis`).
+- A versão (`1.0.0-rc.5`), o sistema e as opções com que o servidor foi iniciado (`--browse`, `--automate-cnis`, `--cnis-pdf` ou `--pick-cnis`).
 - Os passos para reproduzir, com dados sintéticos.
 - O resultado esperado e o resultado observado.
 
@@ -44,14 +44,14 @@ Problemas no gov.br, no Meu INSS ou no portal do órgão devem ir aos canais ofi
 - Não vaza conteúdo de páginas nem faz rede própria. O código em `src/` não tem cliente nem servidor HTTP/TLS, e o `Cargo.lock` não tem crates de HTTP ou TLS; a feature `net` do Tokio aparece apenas pelo transporte stdio do `rmcp` (`tokio feature "net"` ← `rmcp feature "transport-io"`). Ele só executa programas locais: `browse`, `zenity` e `pdftotext`. Em `cnis_automation`, texto de página, DOM, URLs, títulos e logs do navegador não entram nas respostas MCP nem no `stderr`. O que o Browse faz na rede é responsabilidade do próprio Browse.
 - Não grava arquivos nem comprova autenticidade. O servidor não escreve arquivos próprios (no modo `--pick-cnis`, o GTK pode registrar o arquivo em `recently-used.xbel`). Os resultados existem só enquanto o processo roda.
 - Não confirma download em disco. Em `guide_cnis` (`done`), a confirmação é sua; em `cnis_automation`, `download_observed` e `download_requested_unverified` não comprovam gravação em disco, origem, titularidade nem autenticidade do PDF.
-- **Escopo institucional e validação (V1-09):** `--automate-cnis` foi testado **apenas contra um portal sintético local** (ainda não no Meu INSS em produção). Não há autorização expressa de gov.br, INSS, Serpro ou Receita Federal (e ausência de cláusula proibitiva em termos não equivale a permissão). Serviços da Receita Federal (`cpf`, `fiscal`, `ir`) não são automatizados.
+- **Escopo institucional e validação (V1-09):** `--automate-cnis` foi testado contra um portal sintético local. Uma única execução supervisionada no Meu INSS real, em 14/12/2026, chegou às opções do extrato e baixou `vinculos_contribuicoes`. Seguem sem verificação ao vivo o caminho de busca, a entrada por banco, QR code e certificado digital, e as opções `vinculos_contribuicoes_remuneracoes` e `contribuicoes_ano_civil`. Não há autorização expressa de gov.br, INSS, Serpro ou Receita Federal (e ausência de cláusula proibitiva em termos não equivale a permissão). Serviços da Receita Federal (`cpf`, `fiscal`, `ir`) não são automatizados.
 
 ## Verificar a integridade do pacote
 
 Antes de instalar, confira o arquivo com o `.sha256` que acompanha o pacote:
 
 ```sh
-sha256sum -c govbr-mcp-1.0.0-rc.4-x86_64-unknown-linux-gnu.tar.gz.sha256
+sha256sum -c govbr-mcp-1.0.0-rc.5-x86_64-unknown-linux-gnu.tar.gz.sha256
 ```
 
 Instale só se a saída terminar com `OK`.

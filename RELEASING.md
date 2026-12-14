@@ -1,6 +1,6 @@
 # Publicar uma release (mantenedor)
 
-> **Planejado, não executado.** Este roteiro é manual. Nada aqui foi feito: não há tag, release nem pacote público de `1.0.0-rc.4`. O CI não publica nada: não tem job de release e não cria tag nem upload para o GitHub.
+> **Planejado, não executado.** Este roteiro é manual. Nada aqui foi feito: não há tag, release nem pacote público de `1.0.0-rc.5`. O CI não publica nada: não tem job de release e não cria tag nem upload para o GitHub.
 
 ## Pré-condições
 
@@ -43,7 +43,7 @@ O resultado não pode ser maior que `GLIBC_2.39`. Depois confira o arquivo:
 
 ```sh
 cd dist
-sha256sum -c govbr-mcp-1.0.0-rc.4-x86_64-unknown-linux-gnu.tar.gz.sha256
+sha256sum -c govbr-mcp-1.0.0-rc.5-x86_64-unknown-linux-gnu.tar.gz.sha256
 ```
 
 A saída deve terminar com `OK`.
@@ -51,8 +51,8 @@ A saída deve terminar com `OK`.
 ## 3. Criar a tag
 
 ```sh
-git tag -a v1.0.0-rc.4 -m "govbr-mcp 1.0.0-rc.4" <commit-aprovado>
-git push origin v1.0.0-rc.4
+git tag -a v1.0.0-rc.5 -m "govbr-mcp 1.0.0-rc.5" <commit-aprovado>
+git push origin v1.0.0-rc.5
 ```
 
 ## 4. Criar a release como pré-lançamento
@@ -60,16 +60,16 @@ git push origin v1.0.0-rc.4
 Copie a seção da versão do CHANGELOG para um arquivo de notas:
 
 ```sh
-awk '/^## \[1\.0\.0-rc\.4\]/ { p = 1; next } /^## / { p = 0 } p' CHANGELOG.md > notas-rc4.md
+awk '/^## \[1\.0\.0-rc\.5\]/ { p = 1; next } /^## / { p = 0 } p' CHANGELOG.md > notas-rc5.md
 ```
 
 Depois crie a release com os dois arquivos do pacote:
 
 ```sh
-gh release create v1.0.0-rc.4 --repo p4cs-974/govbr-mcp --verify-tag --prerelease \
-  --title "govbr-mcp 1.0.0-rc.4" --notes-file notas-rc4.md \
-  govbr-mcp-1.0.0-rc.4-x86_64-unknown-linux-gnu.tar.gz \
-  govbr-mcp-1.0.0-rc.4-x86_64-unknown-linux-gnu.tar.gz.sha256
+gh release create v1.0.0-rc.5 --repo p4cs-974/govbr-mcp --verify-tag --prerelease \
+  --title "govbr-mcp 1.0.0-rc.5" --notes-file notas-rc5.md \
+  govbr-mcp-1.0.0-rc.5-x86_64-unknown-linux-gnu.tar.gz \
+  govbr-mcp-1.0.0-rc.5-x86_64-unknown-linux-gnu.tar.gz.sha256
 ```
 
 ## 5. Conferir a release como um usuário
@@ -77,9 +77,9 @@ gh release create v1.0.0-rc.4 --repo p4cs-974/govbr-mcp --verify-tag --prereleas
 Em uma pasta vazia, baixe os dois arquivos pelos links do README:
 
 ```sh
-curl -fLO https://github.com/p4cs-974/govbr-mcp/releases/download/v1.0.0-rc.4/govbr-mcp-1.0.0-rc.4-x86_64-unknown-linux-gnu.tar.gz
-curl -fLO https://github.com/p4cs-974/govbr-mcp/releases/download/v1.0.0-rc.4/govbr-mcp-1.0.0-rc.4-x86_64-unknown-linux-gnu.tar.gz.sha256
-sha256sum -c govbr-mcp-1.0.0-rc.4-x86_64-unknown-linux-gnu.tar.gz.sha256
+curl -fLO https://github.com/p4cs-974/govbr-mcp/releases/download/v1.0.0-rc.5/govbr-mcp-1.0.0-rc.5-x86_64-unknown-linux-gnu.tar.gz
+curl -fLO https://github.com/p4cs-974/govbr-mcp/releases/download/v1.0.0-rc.5/govbr-mcp-1.0.0-rc.5-x86_64-unknown-linux-gnu.tar.gz.sha256
+sha256sum -c govbr-mcp-1.0.0-rc.5-x86_64-unknown-linux-gnu.tar.gz.sha256
 ```
 
 A saída deve terminar com `OK`, e o hash deve ser o mesmo do pacote gerado no passo 2. Se os links derem 404, a release não foi publicada como esperado: pare e corrija antes de avisar alguém.
@@ -90,4 +90,4 @@ No GitHub, abra **Settings → Code security** do repositório e confira **Priva
 
 ## Se algo der errado antes de divulgar
 
-Pare e avise Pedro. A release e a tag só são apagadas com a aprovação dele, com `gh release delete v1.0.0-rc.4 --repo p4cs-974/govbr-mcp --cleanup-tag`. Depois de corrigir o problema, a release é criada de novo a partir do passo 1.
+Pare e avise Pedro. A release e a tag só são apagadas com a aprovação dele, com `gh release delete v1.0.0-rc.5 --repo p4cs-974/govbr-mcp --cleanup-tag`. Depois de corrigir o problema, a release é criada de novo a partir do passo 1.

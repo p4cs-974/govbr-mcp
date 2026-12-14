@@ -4,23 +4,23 @@
 
 Servidor MCP local e não oficial para encontrar serviços do gov.br. O catálogo inclui CPF, certidão de regularidade fiscal, CNIS, Carteira de Trabalho Digital e Meu Imposto de Renda.
 
-> **Aviso.** Este projeto é não oficial, não tem vínculo nem autorização expressa de gov.br, INSS, Serpro ou Receita Federal. Esta é a candidata **1.0.0-rc.4**: local e ainda não publicada. Ela está licenciada sob a [licença MIT](LICENSE).
+> **Aviso.** Este projeto é não oficial, não tem vínculo nem autorização expressa de gov.br, INSS, Serpro ou Receita Federal. Esta é a candidata **1.0.0-rc.5**: local e ainda não publicada. Ela está licenciada sob a [licença MIT](LICENSE).
 
 ## Início rápido
 
-Este caminho é para colaboradores privados em Linux x86-64 (glibc 2.39 ou mais recente, sem Rust e sem sudo). Na **1.0.0-rc.4**, o `.tar.gz` já traz `scripts/install.sh` (`0644`) e `docs/automation.md` (`0644`) dentro do pacote; o mantenedor também pode entregar `install.sh` na mesma pasta que o `.tar.gz` e o `.sha256`.
+Este caminho é para colaboradores privados em Linux x86-64 (glibc 2.39 ou mais recente, sem Rust e sem sudo). Na **1.0.0-rc.5**, o `.tar.gz` já traz `scripts/install.sh` (`0644`) e `docs/automation.md` (`0644`) dentro do pacote; o mantenedor também pode entregar `install.sh` na mesma pasta que o `.tar.gz` e o `.sha256`.
 
 Se `install.sh` estiver na mesma pasta dos arquivos do pacote, rode:
 
 ```sh
-bash install.sh install govbr-mcp-1.0.0-rc.4-x86_64-unknown-linux-gnu.tar.gz
+bash install.sh install govbr-mcp-1.0.0-rc.5-x86_64-unknown-linux-gnu.tar.gz
 ```
 
 Ou extraia o pacote e use o `scripts/install.sh` incluído nele:
 
 ```sh
-tar -xzf govbr-mcp-1.0.0-rc.4-x86_64-unknown-linux-gnu.tar.gz
-bash govbr-mcp-1.0.0-rc.4-x86_64-unknown-linux-gnu/scripts/install.sh install govbr-mcp-1.0.0-rc.4-x86_64-unknown-linux-gnu.tar.gz
+tar -xzf govbr-mcp-1.0.0-rc.5-x86_64-unknown-linux-gnu.tar.gz
+bash govbr-mcp-1.0.0-rc.5-x86_64-unknown-linux-gnu/scripts/install.sh install govbr-mcp-1.0.0-rc.5-x86_64-unknown-linux-gnu.tar.gz
 ```
 
 Por padrão, o comando procura `<arquivo.tar.gz>.sha256` na mesma pasta (use `--sha256 <arquivo.sha256>` para indicar outro arquivo e `--replace` para trocar um binário diferente na mesma versão). O instalador confere o checksum, testa `initialize` e instala em `~/.local/opt/govbr-mcp` sem alterar configurações de clientes.
@@ -34,7 +34,7 @@ bash install.sh client claude    # Claude Code
 bash install.sh client codex     # Codex
 ```
 
-- **Com automação opt-in do CNIS** (exige `browse` no `PATH` conectado via `browse status`, navegador visível e login humano; testada **apenas em portal sintético local** — veja [docs/automation.md](docs/automation.md)):
+- **Com automação opt-in do CNIS** (exige `browse` no `PATH` conectado via `browse status`, navegador visível e login humano; testada em portal sintético local e numa única execução supervisionada no Meu INSS real — veja [docs/automation.md](docs/automation.md)):
 
 ```sh
 bash install.sh client claude --automate-cnis
@@ -63,9 +63,9 @@ Depois, rode `bash install.sh doctor` para conferir `arquitetura`, `glibc`, `ini
 
 ### O que esta versão faz hoje
 
-Na **1.0.0-rc.4**, o modo padrão (sem flags) segue exclusivamente guiado: o agente encontra o serviço, entrega o link oficial e conduz o CNIS etapa por etapa enquanto você faz login, segundo fator, captcha/hCaptcha e consentimento na sua própria aba. Com `--browse`, `open_service` abre apenas a página pública do serviço.
+Na **1.0.0-rc.5**, o modo padrão (sem flags) segue exclusivamente guiado: o agente encontra o serviço, entrega o link oficial e conduz o CNIS etapa por etapa enquanto você faz login, segundo fator, captcha/hCaptcha e consentimento na sua própria aba. Com `--browse`, `open_service` abre apenas a página pública do serviço.
 
-Com a flag opt-in `--automate-cnis`, o servidor expõe `cnis_automation` (documentada em [docs/automation.md](docs/automation.md)), que conduz a jornada do CNIS em uma janela visível e isolada do Browse. O login humano, 2FA, captcha/hCaptcha e consentimento continuam exclusivamente com você na janela visível; operação desassistida, polling/monitoramento, execução em lote, contorno de captcha e armazenamento/repasse de credenciais, cookies ou tokens estão fora de escopo. A automação foi verificada **apenas contra um portal sintético local** (ainda não no Meu INSS em produção), não possui autorização expressa de nenhum órgão público (ausência de cláusula não equivale a permissão) e **não automatiza serviços da Receita Federal (`cpf`, `fiscal`, `ir`)**.
+Com a flag opt-in `--automate-cnis`, o servidor expõe `cnis_automation` (documentada em [docs/automation.md](docs/automation.md)), que conduz a jornada do CNIS em uma janela visível e isolada do Browse. O login humano, 2FA, captcha/hCaptcha e consentimento continuam exclusivamente com você na janela visível; operação desassistida, polling/monitoramento, execução em lote, contorno de captcha e armazenamento/repasse de credenciais, cookies ou tokens estão fora de escopo. A automação foi verificada contra um portal sintético local. Uma única execução supervisionada no Meu INSS real, em 14/12/2026, chegou às opções do extrato e baixou `vinculos_contribuicoes`. Ela não possui autorização expressa de nenhum órgão público (ausência de cláusula não equivale a permissão) e **não automatiza serviços da Receita Federal (`cpf`, `fiscal`, `ir`)**.
 
 ### Exemplo: vínculos sem salários
 
@@ -102,12 +102,12 @@ Este é o caminho manual, alternativa ao instalador. Requisitos:
 
 ### Instalação manual
 
-Os links abaixo apontam para a página de releases do repositório `p4cs-974/govbr-mcp`, com a tag `v1.0.0-rc.4` marcada como pré-lançamento. Essa release ainda não foi publicada, então os links devolvem erro 404. Por enquanto, o mantenedor entrega os arquivos diretamente. Se eles chegarem dentro de um `.zip` (por exemplo, um artefato de CI), extraia o `.zip` primeiro e coloque-os na mesma pasta; o bloco abaixo baixa os arquivos da release:
+Os links abaixo apontam para a página de releases do repositório `p4cs-974/govbr-mcp`, com a tag `v1.0.0-rc.5` marcada como pré-lançamento. Essa release ainda não foi publicada, então os links devolvem erro 404. Por enquanto, o mantenedor entrega os arquivos diretamente. Se eles chegarem dentro de um `.zip` (por exemplo, um artefato de CI), extraia o `.zip` primeiro e coloque-os na mesma pasta; o bloco abaixo baixa os arquivos da release:
 
 ```sh
-curl -fLO https://github.com/p4cs-974/govbr-mcp/releases/download/v1.0.0-rc.4/govbr-mcp-1.0.0-rc.4-x86_64-unknown-linux-gnu.tar.gz
-curl -fLO https://github.com/p4cs-974/govbr-mcp/releases/download/v1.0.0-rc.4/govbr-mcp-1.0.0-rc.4-x86_64-unknown-linux-gnu.tar.gz.sha256
-sha256sum -c govbr-mcp-1.0.0-rc.4-x86_64-unknown-linux-gnu.tar.gz.sha256
+curl -fLO https://github.com/p4cs-974/govbr-mcp/releases/download/v1.0.0-rc.5/govbr-mcp-1.0.0-rc.5-x86_64-unknown-linux-gnu.tar.gz
+curl -fLO https://github.com/p4cs-974/govbr-mcp/releases/download/v1.0.0-rc.5/govbr-mcp-1.0.0-rc.5-x86_64-unknown-linux-gnu.tar.gz.sha256
+sha256sum -c govbr-mcp-1.0.0-rc.5-x86_64-unknown-linux-gnu.tar.gz.sha256
 ```
 
 A saída deve terminar com `OK`. Se aparecer `FAILED` ou qualquer outra coisa, não instale.
@@ -115,9 +115,9 @@ A saída deve terminar com `OK`. Se aparecer `FAILED` ou qualquer outra coisa, n
 Extraia o pacote, instale o binário na pasta da versão e aponte `current` para ela:
 
 ```sh
-tar -xzf govbr-mcp-1.0.0-rc.4-x86_64-unknown-linux-gnu.tar.gz
-install -Dm755 govbr-mcp-1.0.0-rc.4-x86_64-unknown-linux-gnu/govbr-mcp ~/.local/opt/govbr-mcp/1.0.0-rc.4/govbr-mcp
-ln -sfn 1.0.0-rc.4 ~/.local/opt/govbr-mcp/current
+tar -xzf govbr-mcp-1.0.0-rc.5-x86_64-unknown-linux-gnu.tar.gz
+install -Dm755 govbr-mcp-1.0.0-rc.5-x86_64-unknown-linux-gnu/govbr-mcp ~/.local/opt/govbr-mcp/1.0.0-rc.5/govbr-mcp
+ln -sfn 1.0.0-rc.5 ~/.local/opt/govbr-mcp/current
 ```
 
 No cliente MCP, use o caminho absoluto `~/.local/opt/govbr-mcp/current/govbr-mcp`. `~` não é expandido em arquivos JSON de configuração, então escreva o caminho completo. Como o caminho passa por `current`, uma atualização troca só o link. Com o usuário `voce`, o exemplo fica assim:
@@ -183,7 +183,7 @@ govbr-mcp [--browse] [--automate-cnis] [--cnis-pdf CAMINHO | --pick-cnis]
 Rodar `govbr-mcp --help` ou `govbr-mcp -h` imprime a linha de uso e sai com código 0.
 
 - `--browse`: abre fichas públicas no Browse. Com essa opção, `open_service` abre a aba sem nova confirmação do servidor. A aba abre quando o agente chama a ferramenta. Veja abaixo.
-- `--automate-cnis`: habilita a ferramenta opt-in `cnis_automation` para conduzir o extrato CNIS em janela visível e isolada do Browse (login humano, testada apenas em portal sintético local). A opção com remunerações só é clicada depois de você concordar no chat e dizer Sim numa janela local do Zenity na sua tela. Veja [docs/automation.md](docs/automation.md).
+- `--automate-cnis`: habilita a ferramenta opt-in `cnis_automation` para conduzir o extrato CNIS em janela visível e isolada do Browse (login humano, testada em portal sintético local e numa única execução supervisionada no Meu INSS real). A opção com remunerações só é clicada depois de você concordar no chat e dizer Sim numa janela local do Zenity na sua tela. Veja [docs/automation.md](docs/automation.md).
 - `--cnis-pdf CAMINHO`: confere o PDF do CNIS que você indicou ao iniciar o servidor.
 - `--pick-cnis`: abre um seletor de arquivos local quando o agente pede a conferência.
 
@@ -209,13 +209,13 @@ No cliente MCP, use um destes `args`:
 - Com arquivo fixo: `"args": ["--cnis-pdf", "/home/voce/cnis.pdf"]`.
 - Com Browse e seletor: `"args": ["--browse", "--pick-cnis"]`.
 
-Ao receber `initialize`, o servidor responde com `serverInfo.name` igual a `govbr-mcp` e a versão do pacote (nesta release, `1.0.0-rc.4`).
+Ao receber `initialize`, o servidor responde com `serverInfo.name` igual a `govbr-mcp` e a versão do pacote (nesta release, `1.0.0-rc.5`).
 
 ## Remover
 
 `bash install.sh uninstall` remove a versão atual e aponta `current` de volta para `previous`, se existir. `bash install.sh uninstall <versão>` remove uma versão específica. `bash install.sh uninstall --all` apaga a pasta inteira, somente se ela tiver apenas o layout do instalador. Nenhum desses comandos altera a configuração do cliente; ao remover a instalação atual ou total, o script imprime os comandos `claude mcp remove` e `codex mcp remove` para você rodar se quiser apagar a entrada.
 
-Manualmente, apague a entrada do servidor na configuração do cliente, reinicie o cliente e rode `rm ~/.local/opt/govbr-mcp/current` e `rm -r ~/.local/opt/govbr-mcp/1.0.0-rc.4`.
+Manualmente, apague a entrada do servidor na configuração do cliente, reinicie o cliente e rode `rm ~/.local/opt/govbr-mcp/current` e `rm -r ~/.local/opt/govbr-mcp/1.0.0-rc.5`.
 
 O servidor não cria, não guarda e não lê arquivos próprios. Não há banco de dados nem histórico. Os resultados existem só enquanto o processo roda. Esses passos não removem o Browse, o `zenity` nem o `pdftotext`.
 
@@ -223,9 +223,9 @@ Os passos acima também não apagam o registro de arquivos recentes do GTK. Veja
 
 ## Voltar à versão anterior
 
-A versão anterior empacotada é a 1.0.0-rc.3, também candidata local e não publicada. Antes de trocar de versão, guarde o `.tar.gz` e o `.sha256` de cada versão instalada, não só a pasta. Não apague a versão anterior até a nova funcionar.
+A versão anterior empacotada é a 1.0.0-rc.4, também candidata local e não publicada. Antes de trocar de versão, guarde o `.tar.gz` e o `.sha256` de cada versão instalada, não só a pasta. Não apague a versão anterior até a nova funcionar.
 
-Com o instalador, `bash install.sh rollback` troca `current` com `previous` e testa a versão restaurada. Se `previous` não existir, reinstale a versão anterior a partir do pacote guardado: `bash install.sh install govbr-mcp-1.0.0-rc.3-x86_64-unknown-linux-gnu.tar.gz`.
+Com o instalador, `bash install.sh rollback` troca `current` com `previous` e testa a versão restaurada. Se `previous` não existir, reinstale a versão anterior a partir do pacote guardado: `bash install.sh install govbr-mcp-1.0.0-rc.4-x86_64-unknown-linux-gnu.tar.gz`.
 
 Manualmente, confira o `.sha256` guardado, instale o binário em `~/.local/opt/govbr-mcp/<versão anterior>/` e rode `ln -sfn <versão anterior> ~/.local/opt/govbr-mcp/current`. A configuração do cliente não muda.
 
@@ -343,7 +343,7 @@ Cada chamada é uma nova escolha. O servidor não guarda resultado entre chamada
 - Em uma área de trabalho real, o GTK pode registrar o arquivo escolhido na lista de arquivos recentes (`recently-used.xbel`). O servidor não controla esse registro.
 - Aceita só arquivo regular de até 20 MiB. O texto extraído tem limite de 8 MiB.
 - O reconhecimento por palavras não comprova origem, titularidade, autenticidade, tempo de contribuição nem direito a benefício. Uma referência MM/AAAA pode aparecer por vários motivos. PDFs digitalizados sem texto podem não ser reconhecidos.
-- **Escopo institucional e validação (V1-09):** `--automate-cnis` / `cnis_automation` foi verificada **apenas contra um portal sintético local** (Anomaly Browse 0.4.0) e não foi testada no Meu INSS real; rótulos reais divergentes acionam parada segura. Opera somente com o usuário presente em navegador visível, com login, 2FA, captcha/hCaptcha e consentimento exclusivamente humanos. Não há autorização expressa de gov.br, INSS, Serpro ou Receita Federal (ausência de proibição em termos não equivale a permissão). Serviços da Receita Federal (`cpf`, `fiscal`, `ir`) não são automatizados, e operação desassistida, polling/monitoramento, execução em lote, contorno de captcha e armazenamento ou repasse de credenciais, cookies ou tokens estão fora de escopo. Veja [docs/automation.md](docs/automation.md).
+- **Escopo institucional e validação (V1-09):** `--automate-cnis` / `cnis_automation` foi verificada contra um portal sintético local (Anomaly Browse 0.4.0). Uma única execução supervisionada no Meu INSS real, em 14/12/2026, chegou às opções do extrato e baixou `vinculos_contribuicoes`. Seguem sem verificação ao vivo o caminho de busca, a entrada por banco, QR code e certificado digital, e as opções `vinculos_contribuicoes_remuneracoes` e `contribuicoes_ano_civil`. Rótulos reais divergentes acionam parada segura. Opera somente com o usuário presente em navegador visível, com login, 2FA, captcha/hCaptcha e consentimento exclusivamente humanos. Não há autorização expressa de gov.br, INSS, Serpro ou Receita Federal (ausência de proibição em termos não equivale a permissão). Serviços da Receita Federal (`cpf`, `fiscal`, `ir`) não são automatizados, e operação desassistida, polling/monitoramento, execução em lote, contorno de captcha e armazenamento ou repasse de credenciais, cookies ou tokens estão fora de escopo. Veja [docs/automation.md](docs/automation.md).
 
 ## Compilar a partir do código
 
@@ -375,14 +375,14 @@ O repositório traz uma suíte automatizada em `./tests/acceptance/run.sh` (disp
 Com um `.tar.gz` verificado e o `.sha256` correspondente ao lado (ou indicados por `--sha256` / `--previous-sha256`), rode um único comando a partir da raiz do checkout:
 
 ```sh
-./tests/acceptance/run.sh dist/govbr-mcp-1.0.0-rc.4-x86_64-unknown-linux-gnu.tar.gz
+./tests/acceptance/run.sh dist/govbr-mcp-1.0.0-rc.5-x86_64-unknown-linux-gnu.tar.gz
 ```
 
 Para validar também o retorno real à versão anterior (`rollback`), passe `--previous`:
 
 ```sh
-./tests/acceptance/run.sh dist/govbr-mcp-1.0.0-rc.4-x86_64-unknown-linux-gnu.tar.gz \
-  --previous dist/govbr-mcp-1.0.0-rc.3-x86_64-unknown-linux-gnu.tar.gz
+./tests/acceptance/run.sh dist/govbr-mcp-1.0.0-rc.5-x86_64-unknown-linux-gnu.tar.gz \
+  --previous dist/govbr-mcp-1.0.0-rc.4-x86_64-unknown-linux-gnu.tar.gz
 ```
 
 - **Isolamento e segurança:** o runner confere o nome do pacote e o SHA-256 antes de extrair qualquer byte, roda sem privilégios dentro de um sandbox `bwrap` (bubblewrap) sem rede (apenas `lo`) e sem acesso de escrita ao ambiente real, e confere por hash antes e depois que `~/.claude/settings*.json`, `mcpServers` em `~/.claude.json`, `~/.codex/config.toml` e `~/.local/opt/govbr-mcp` permaneceram intocados.

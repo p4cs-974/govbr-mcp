@@ -2,7 +2,7 @@
 
 Interface e runbook da ferramenta `cnis_automation`: parâmetros, resposta, fluxo, limites de segurança, limites institucionais, prazos, operação e lacunas para aceitação ao vivo.
 
-> **Aviso.** O `govbr-mcp` é não oficial e não tem vínculo nem autorização expressa de gov.br, INSS, Serpro ou Receita Federal. A automação abaixo foi verificada **apenas contra um portal sintético local** (com Anomaly Browse 0.4.0) e **ainda não foi testada no Meu INSS / gov.br em produção**. Você continua responsável pelo login humano em janela visível, pelas autorizações e pela conferência do documento baixado.
+> **Aviso.** O `govbr-mcp` é não oficial e não tem vínculo nem autorização expressa de gov.br, INSS, Serpro ou Receita Federal. A automação abaixo foi verificada contra um portal sintético local (com Anomaly Browse 0.4.0) e numa única execução supervisionada no Meu INSS real. O que essa execução cobriu e o que segue sem verificação ao vivo estão na [seção 7](#7-aceitação-ao-vivo). Você continua responsável pelo login humano em janela visível, pelas autorizações e pela conferência do documento baixado.
 
 ## 1. O que é, o que não é e como ativar
 
@@ -145,7 +145,7 @@ Todas as respostas trazem os mesmos cinco campos:
 2. **Entrada manual no gov.br (`sign_in_required` / `session_expired`)**: quando a aba cai na tela de login (`sso.acesso.gov.br` ou botão “Entrar com gov.br”), a automação para. Somente você (humano) digita senha, código de segundo fator (2FA), resolve captcha/hCaptcha e confirma consentimento diretamente na janela visível controlada por você. Nenhum script lê, toca ou contorna telas de login ou captchas.
    - Em páginas públicas iniciais que mostram simultaneamente o atalho do CNIS e o botão “Entrar com gov.br”, a sessão ainda não é marcada como autenticada (`authenticated_seen` só é marcado quando `c.entrar == 0` junto ao conteúdo do portal), evitando falso `session_expired` no primeiro login.
    - Se a sessão já esteve autenticada e voltar para o login, o status é `session_expired`; entre de novo na janela e peça ao agente para chamar `resume`.
-3. **`resume`**: depois que você conclui o login, o agente chama `resume`. A automação navega pelo portal (pelo atalho **Extrato de Contribuições (CNIS)** ou buscando `CNIS` no campo **Do que você precisa?**, seguido de **Baixar Documento**) até alcançar a tela com as três opções de extrato. Como os testes até aqui ocorreram apenas em portal sintético local, rótulos ou fluxos do portal real podem divergir e acionar parada segura (`unrecognized_screen` ou `ambiguous_control`).
+3. **`resume`**: depois que você conclui o login, o agente chama `resume`. A automação navega pelo portal (pelo atalho **Extrato de Contribuições (CNIS)** ou buscando `CNIS` no campo **Do que você precisa?**, seguido de **Baixar Documento**) até alcançar a tela com as três opções de extrato. O caminho de busca ainda não foi exercitado no portal real (veja a [seção 7](#7-aceitação-ao-vivo)), e rótulos ou fluxos do portal real podem divergir e acionar parada segura (`unrecognized_screen` ou `ambiguous_control`).
 4. **`choice_required`**: quando as três opções estão visíveis e únicas na tela, a automação devolve `choice_required`. O agente deve perguntar a você qual opção baixar e nunca escolher por conta própria:
    - `vinculos_contribuicoes`: "Vínculos e contribuições" serve para comprovar vínculos sem valores de salário.
    - `vinculos_contribuicoes_remuneracoes`: "Vínculos, contribuições e remunerações" inclui os valores de salário (remunerações).

@@ -426,7 +426,7 @@ cmd_github() {
     esac
     shift
   done
-  [ -n "$tag" ] || usage_error "informe a tag, por exemplo v1.0.0-rc.4"
+  [ -n "$tag" ] || usage_error "informe a tag, por exemplo v1.0.0-rc.5"
   [[ "$tag" =~ ^v(.+)$ ]] || usage_error "a tag deve começar com v"
   ver="${BASH_REMATCH[1]}"
   [[ "$ver" =~ $VERSION_RE ]] || die "tag inválida: $tag"

@@ -1,6 +1,16 @@
 # Changelog
 
-## [Não publicado]
+## [1.0.0-rc.5] - 2026-12-14
+
+> Candidato local, não publicado. Ainda não há tag, release publicada nem pacote público. Substitui a 1.0.0-rc.4.
+
+### Corrigido
+
+- **Atalho do CNIS no portal real:** a automação conta como alvo de clique só controles interativos (botões, links, papéis ARIA de controle, `tabindex` não negativo e rótulos ligados a um controle). Um breadcrumb ou um `h2[tabindex=-1]` com o texto “Extrato de Contribuições (CNIS)” não torna mais o atalho ambíguo (`ambiguous_control`).
+
+### Aceitação ao vivo
+
+- **Primeira execução supervisionada no Meu INSS real (14/12/2026):** na conta do titular, com a janela visível, a automação chegou ao diálogo de opções e baixou `vinculos_contribuicoes` (`download_observed`). Seguem sem verificação ao vivo o caminho de busca, a entrada por banco, QR code e certificado digital, e as opções `vinculos_contribuicoes_remuneracoes` e `contribuicoes_ano_civil`. Veja `docs/automation.md`, seção 7.
 
 ### Adicionado
 
