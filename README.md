@@ -4,11 +4,11 @@
 
 Servidor MCP local e não oficial para encontrar serviços do gov.br. O catálogo inclui CPF, certidão de regularidade fiscal, CNIS, Carteira de Trabalho Digital e Meu Imposto de Renda.
 
-> **Aviso.** Este projeto é não oficial, não tem vínculo nem autorização expressa de gov.br, INSS, Serpro ou Receita Federal. Esta é a candidata **1.0.0-rc.5**: local e ainda não publicada. Ela está licenciada sob a [licença MIT](LICENSE).
+> **Aviso.** Este projeto é não oficial, não tem vínculo nem autorização expressa de gov.br, INSS, Serpro ou Receita Federal. Esta é a **1.0.0-rc.5**, publicada como pré-lançamento nas [releases do GitHub](https://github.com/p4cs-974/govbr-mcp/releases/tag/v1.0.0-rc.5). Ela está licenciada sob a [licença MIT](LICENSE).
 
 ## Início rápido
 
-Este caminho é para colaboradores privados em Linux x86-64 (glibc 2.39 ou mais recente, sem Rust e sem sudo). Na **1.0.0-rc.5**, o `.tar.gz` já traz `scripts/install.sh` (`0644`) e `docs/automation.md` (`0644`) dentro do pacote; o mantenedor também pode entregar `install.sh` na mesma pasta que o `.tar.gz` e o `.sha256`.
+Este caminho é para Linux x86-64 (glibc 2.39 ou mais recente, sem Rust e sem sudo). Baixe antes o `.tar.gz` e o `.sha256` da release, como em [Instalação manual](#instalação-manual). Na **1.0.0-rc.5**, o `.tar.gz` já traz `scripts/install.sh` (`0644`) e `docs/automation.md` (`0644`) dentro do pacote; o mantenedor também pode entregar `install.sh` na mesma pasta que o `.tar.gz` e o `.sha256`.
 
 Se `install.sh` estiver na mesma pasta dos arquivos do pacote, rode:
 
@@ -102,7 +102,7 @@ Este é o caminho manual, alternativa ao instalador. Requisitos:
 
 ### Instalação manual
 
-Os links abaixo apontam para a página de releases do repositório `p4cs-974/govbr-mcp`, com a tag `v1.0.0-rc.5` marcada como pré-lançamento. Essa release ainda não foi publicada, então os links devolvem erro 404. Por enquanto, o mantenedor entrega os arquivos diretamente. Se eles chegarem dentro de um `.zip` (por exemplo, um artefato de CI), extraia o `.zip` primeiro e coloque-os na mesma pasta; o bloco abaixo baixa os arquivos da release:
+Os links abaixo baixam os arquivos da release `v1.0.0-rc.5` do repositório `p4cs-974/govbr-mcp`, marcada como pré-lançamento:
 
 ```sh
 curl -fLO https://github.com/p4cs-974/govbr-mcp/releases/download/v1.0.0-rc.5/govbr-mcp-1.0.0-rc.5-x86_64-unknown-linux-gnu.tar.gz
@@ -155,9 +155,9 @@ Em outros clientes, o formato da configuração muda. O que não muda é o camin
 
 Reinicie o cliente MCP. Depois confirme que aparecem `search_services`, `open_service` e `guide_cnis`. Com `--automate-cnis`, aparece também `cnis_automation`. Com `--pick-cnis` ou `--cnis-pdf`, aparece também `cnis_summary`.
 
-### Instalação pelo GitHub (futura)
+### Instalação pelo GitHub
 
-**Ainda não funciona.** Nenhuma release foi publicada no GitHub. Quando houver uma release privada, rode `gh auth login` e depois `bash install.sh github v<versão> [--repo <dono/repo>] [--replace]`. O repositório padrão é `p4cs-974/govbr-mcp`, `--replace` substitui uma versão já instalada com outro binário e o script não guarda tokens.
+Com o [GitHub CLI](https://cli.github.com/) autenticado (`gh auth login`), rode `bash install.sh github v1.0.0-rc.5 [--repo <dono/repo>] [--replace]`. O repositório padrão é `p4cs-974/govbr-mcp`, `--replace` substitui uma versão já instalada com outro binário e o script não guarda tokens.
 
 ## Dependências opcionais
 
@@ -223,7 +223,7 @@ Os passos acima também não apagam o registro de arquivos recentes do GTK. Veja
 
 ## Voltar à versão anterior
 
-A versão anterior empacotada é a 1.0.0-rc.4, também candidata local e não publicada. Antes de trocar de versão, guarde o `.tar.gz` e o `.sha256` de cada versão instalada, não só a pasta. Não apague a versão anterior até a nova funcionar.
+A versão anterior empacotada é a 1.0.0-rc.4, uma candidata local que não foi publicada. Antes de trocar de versão, guarde o `.tar.gz` e o `.sha256` de cada versão instalada, não só a pasta. Não apague a versão anterior até a nova funcionar.
 
 Com o instalador, `bash install.sh rollback` troca `current` com `previous` e testa a versão restaurada. Se `previous` não existir, reinstale a versão anterior a partir do pacote guardado: `bash install.sh install govbr-mcp-1.0.0-rc.4-x86_64-unknown-linux-gnu.tar.gz`.
 

@@ -2,7 +2,7 @@
 
 ## [1.0.0-rc.5] - 2026-12-14
 
-> Candidato local, não publicado. Ainda não há tag, release publicada nem pacote público. Substitui a 1.0.0-rc.4.
+> Pré-lançamento publicado no GitHub em 14/12/2026, com a tag `v1.0.0-rc.5`. Substitui a 1.0.0-rc.4, que não foi publicada.
 
 ### Corrigido
 

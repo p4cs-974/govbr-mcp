@@ -31,7 +31,7 @@ test "$(du -m target/release/govbr-mcp | cut -f1)" -le 25
 
 ## 2. Gerar e conferir o pacote
 
-Prefira o pacote gerado pelo CI no GitHub (ubuntu-24.04, glibc 2.39). Ele fica no artefato `govbr-mcp-x86_64-unknown-linux-gnu`, que vem num `.zip` com retenção de 7 dias.
+Publique o pacote que passou pelos aceites. O build não é reproduzível byte a byte: na 1.0.0-rc.5, o binário do artefato `govbr-mcp-x86_64-unknown-linux-gnu` do CI (ubuntu-24.04) era diferente do binário gerado localmente no mesmo commit. Para publicar o pacote do CI, rode os aceites sobre ele antes.
 
 Se gerar o pacote à mão, rode `.github/release/package.sh target/release/govbr-mcp dist` num commit sem mudanças pendentes. Antes de enviar o binário, confira o piso de glibc:
 
@@ -86,7 +86,7 @@ A saída deve terminar com `OK`, e o hash deve ser o mesmo do pacote gerado no p
 
 ## 6. Relato privado de vulnerabilidades (passo do mantenedor)
 
-No GitHub, abra **Settings → Code security** do repositório e confira **Private vulnerability reporting**. Se estiver desligado, ative-o. Depois confira se a aba **Security** mostra **Report a vulnerability**. Esse passo é uma decisão do mantenedor e não foi feito aqui. Enquanto ele não for conferido, o `SECURITY.md` mantém o caminho de fallback.
+No GitHub, abra **Settings → Code security** do repositório e confira **Private vulnerability reporting**. Se estiver desligado, ative-o. Depois confira se a aba **Security** mostra **Report a vulnerability**. O GitHub só oferece o relato privado em repositório público. Ele foi ativado em 14/12/2026, quando o repositório ficou público. O `SECURITY.md` mantém o caminho de fallback para quem não vir a opção.
 
 ## Se algo der errado antes de divulgar
 

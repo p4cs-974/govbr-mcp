@@ -2,16 +2,14 @@
 
 ## Versões suportadas
 
-Hoje a única versão em avaliação é a **1.0.0-rc.5**: candidata local e ainda não publicada. As 1.0.0-rc.1, 1.0.0-rc.2, 1.0.0-rc.3 e 1.0.0-rc.4, também locais e não publicadas, foram substituídas por ela. Nenhuma versão publicada recebe correções ainda.
+Hoje a única versão suportada é a **1.0.0-rc.5**, publicada como pré-lançamento no GitHub. As 1.0.0-rc.1, 1.0.0-rc.2, 1.0.0-rc.3 e 1.0.0-rc.4, locais e não publicadas, foram substituídas por ela. Correções saem numa nova versão.
 
 ## Como relatar uma vulnerabilidade
 
 Não descreva a falha em issue pública.
 
-- Se o repositório https://github.com/p4cs-974/govbr-mcp mostrar o relato privado de vulnerabilidades (aba **Security**, opção **Report a vulnerability**), use essa opção.
+- Use o relato privado de vulnerabilidades do GitHub: aba **Security** de https://github.com/p4cs-974/govbr-mcp, opção **Report a vulnerability**.
 - Se essa opção não aparecer, abra uma issue pública pedindo apenas um contato privado. Não inclua nenhum detalhe da falha.
-
-O mantenedor ainda não confirmou se o relato privado está ativo no repositório.
 
 ## O que incluir no relato
 
