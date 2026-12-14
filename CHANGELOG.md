@@ -45,9 +45,9 @@
 
 - Aprovação do candidato por Pedro.
 - Execução aprovada do laboratório automatizado de aceite de onboarding em Linux (`./tests/acceptance/run.sh` com o pacote verificado e `--previous` para rollback), substituindo a dependência de teste manual por terceiros.
-- Conversas em linguagem natural no OpenCode.
+- Aceite conversacional cego em PT-BR no **Claude Agent Sonnet 5.5 High** sobre o binário empacotado via stdio (o OpenCode permanece apenas como compatibilidade opcional de cliente stdio).
 - Verificação autenticada por um titular no Meu INSS real (incluindo o fluxo opt-in `--automate-cnis`).
-- Primeira execução real do CI no GitHub.
+- CI verde no GitHub (`.github/workflows/ci.yml`) para o candidato atual.
 - Confirmação de que o relato privado de vulnerabilidades do GitHub está ativo.
 - Criação da tag e da release.
 

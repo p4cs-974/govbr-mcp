@@ -9,6 +9,7 @@ Antes de executar os passos manuais abaixo, todas estas condições precisam est
 - Aceite automatizado de onboarding em Linux (`./tests/acceptance/run.sh` com `.tar.gz` e `.sha256` verificados e `--previous` para rollback real) aprovado com código de saída `0` sem alterar configurações reais do usuário, substituindo a validação manual de onboarding por outra pessoa.
 - Aceite conversacional cego em PT-BR com **Claude Agent Sonnet 5.5 High** no binário empacotado via stdio concluído e revisado no candidato a ser publicado, substituindo a antiga revisão conversacional obrigatória no OpenCode (o OpenCode permanece apenas como compatibilidade opcional de cliente stdio).
 - Verificação ao vivo supervisionada por um titular no Meu INSS real (`meu.inss.gov.br` / `sso.acesso.gov.br`, incluindo `--automate-cnis` / `cnis_automation`, com login, 2FA, captcha/hCaptcha e consentimento exclusivamente humanos em navegador visível) concluída.
+- CI verde no GitHub (`.github/workflows/ci.yml`) no commit candidato atual.
 - Limites de escopo e termos de uso da revisão V1-09 respeitados e documentados (`docs/automation.md`): operação somente em navegador visível com login humano, nenhuma alegação de autorização expressa de órgãos públicos e nenhuma automação de serviços da Receita Federal (`cpf`, `fiscal`, `ir`).
 - Situação do relato privado de vulnerabilidades conferida (passo 6) e aprovação explícita de Pedro para o candidato e o commit que serão publicados.
 
