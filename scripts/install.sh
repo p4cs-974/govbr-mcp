@@ -789,7 +789,7 @@ cmd_client() {
     fi
     case "$target" in
       claude)
-        printf '%s, defina MCP_TOOL_TIMEOUT=%s%s no ambiente do Claude Code (não verificado de ponta a ponta).\n' "$motivo" "$timeout_ms" "$note"
+        printf '%s, defina MCP_TOOL_TIMEOUT=%s%s no ambiente antes de iniciar o Claude Code.\n' "$motivo" "$timeout_ms" "$note"
         ;;
       codex)
         codex_dir="${CODEX_HOME:-${HOME:-}/.codex}"

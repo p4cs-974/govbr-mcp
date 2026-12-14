@@ -12,6 +12,11 @@
 
 - **Primeira execução supervisionada no Meu INSS real (14/12/2026):** na conta do titular, com a janela visível, a automação chegou ao diálogo de opções e baixou `vinculos_contribuicoes` (`download_observed`). Seguem sem verificação ao vivo o caminho de busca, a entrada por banco, QR code e certificado digital, e as opções `vinculos_contribuicoes_remuneracoes` e `contribuicoes_ano_civil`. Veja `docs/automation.md`, seção 7.
 
+### Documentação
+
+- **Tempo limite no Claude Code medido:** no Claude Code 2.1.346, `MCP_TOOL_TIMEOUT` vale tanto no ambiente quanto no bloco `env` de um arquivo de configurações. Com `180000`, uma chamada de 170 s terminou e uma de 200 s foi cancelada aos 180 s. O README e o instalador deixam de dizer que a variável não foi verificada.
+- **Termos de uso relidos em 14/12/2026:** `docs/automation.md` §5 agora cita os termos atuais do portal gov.br, da Conta gov.br (versão 4.1, antes ilegível) e a política de privacidade do Meu INSS, todos sem cláusula sobre automação. Também registra que a cláusula de robôs dos termos legados do aplicativo, de vigência incerta, alcançaria a automação.
+
 ### Adicionado
 
 - **Aceite automatizado de onboarding (Linux):** laboratório em `tests/acceptance/run.sh` que substitui a validação manual de onboarding por terceiros, executando instalação, `doctor`, registro em clientes, jornada guiada e automatizada do CNIS em portal sintético, seletor de PDF, `rollback` (`--previous`), `uninstall` e checagem de vazamentos em sandbox `bwrap` sem rede, com verificação de invariância das configurações reais do usuário e relatórios em PT-BR (`report.md`) e JSON (`report.json`).
