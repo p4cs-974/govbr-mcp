@@ -258,13 +258,14 @@ Esta seção registra o enquadramento verificado em fontes públicas oficiais (s
 - Camada stub e stdio (sem navegador real): `cargo test --locked --lib automation` e `cargo test --locked --test automation_stdio`.
 - Camada real com Anomaly Browse contra o portal sintético local (`127.0.0.1` / `localhost`, sem acessar o gov.br): `cargo test --locked --features e2e-portal --test automation_e2e -- --ignored --test-threads=1` (exige `browse status` conectado).
 
-## 7. Lacunas para aceitação ao vivo
+## 7. Aceitação ao vivo
 
-No Meu INSS real, em 14 de dezembro de 2026, a verificação confirmou os rótulos do atalho “Extrato de Contribuições (CNIS)”, do botão “Baixar Documento” e das três opções do extrato. O botão abriu o diálogo de opções na própria aba, sem nova aba nem pop-up. O mecanismo de download após selecionar uma opção segue sem verificação no portal.
+Verificado no Meu INSS real em 14 de dezembro de 2026, na conta do titular, com a janela visível e um único extrato `vinculos_contribuicoes`:
 
-Ainda falta confirmar no portal real:
+- **Rótulos e DOM.** “Entrar com gov.br”, “Extrato de Contribuições (CNIS)”, “Baixar Documento” e as três opções batem com o portal. A página do CNIS repete o rótulo do atalho num breadcrumb e num título, que ficam fora da contagem de controles. O campo “Do que você precisa?” existe na página inicial, mas o caminho de busca não foi exercitado.
+- **“Baixar Documento”.** Só abre o diálogo de opções na própria aba. Nenhum download começa sozinho.
+- **Login.** CPF, senha e verificação em duas etapas ficaram todos em `sso.acesso.gov.br`. Se o gov.br usar outro host, a automação para com `untrusted_origin` (falha fechada).
+- **Download.** A opção gera o PDF por uma URL `blob:` da própria origem do portal, em cerca de 2 s, dentro da janela de 6 s. O `govbr-mcp` devolve `download_observed`.
+- **Janela e `stop`.** A sessão abre numa janela própria, sem pop-ups, e `stop` a fecha.
 
-- **“Baixar Documento”.** Confirme se ele também dispara um download sozinho além de abrir o diálogo. Se disparar, o `resume` baixaria sem escolha do usuário.
-- **Redirecionamento real de login.** Só `sso.acesso.gov.br` é permitido. Se o gov.br usar outro host durante o login, a automação para com `untrusted_origin` (falha fechada). Em 14 de dezembro de 2026, o login com CPF, senha e verificação em duas etapas ficou todo em `sso.acesso.gov.br`. Os outros meios de entrada (banco, QR code, certificado digital) não foram testados.
-- **Mecanismo real de download.** Confirme se é `content-disposition: attachment`, `blob:` ou pop-up (PDFs abertos inline na própria aba ficam intencionalmente em `download_requested_unverified`). Se o download for lento, a janela de 6 s pode terminar antes.
-- **Pop-ups e visibilidade da janela.** Confirme que `stop` fecha eventuais pop-ups abertos pelo clique e que a janela aberta com `newWindow: true` aparece visível e fácil de achar para o usuário.
+Seguem sem verificação ao vivo: o caminho de busca, os meios de entrada por banco, QR code e certificado digital, e as opções `vinculos_contribuicoes_remuneracoes` e `contribuicoes_ano_civil`.
