@@ -1,0 +1,225 @@
+#!/usr/bin/python3 -I
+"""Controlled fake `browse` CLI for the acceptance runner (tests/acceptance/README.md; MCP over stdio, newline-delimited JSON-RPC).
+
+The classification markers match the server's automation scripts. Answers initialize/tools/list/ping and
+serves `tabs` (new, close) and `execute`. `execute` is classified by the fixed markers in the server's own scripts and
+answered from a small portal model. Every frame and semantic event is logged to $PILOT_STATE/fake-browse.jsonl with
+epoch "ts", pid and a sequence number `seq` (kept in $PILOT_STATE/seq.txt, this fake's own counter; fakes/zenity
+keeps no sequence). `tabs new` also logs the `url` argument.
+With PILOT_STATE the portal is $PILOT_STATE/portal.json under $PILOT_STATE/portal.lock. Without PILOT_STATE the
+portal lives in memory for this process only: nothing is written (not even to the cwd) and no event is logged.
+"""
+import fcntl, json, os, re, sys, time
+
+STATE = os.environ.get("PILOT_STATE", "")
+PID = os.getpid()
+KEYS = ["entrar", "shortcut", "search", "baixar", "vc", "vcr", "ano"]
+PAGE_COUNTS = {"home": {"shortcut": 1}, "cnis": {"baixar": 1}, "choices": {"vc": 1, "vcr": 1, "ano": 1}}
+# Used only without PILOT_STATE (in-memory portal, same shape as portal.json).
+MEM_PORTAL = {"auth": False, "dl": "observed", "page": None, "clicks": {}}
+
+LOG = os.path.join(STATE, "fake-browse.jsonl") if STATE else None
+PORTAL = os.path.join(STATE, "portal.json") if STATE else None
+LOCK = os.path.join(STATE, "portal.lock") if STATE else None
+SEQ = os.path.join(STATE, "seq.txt") if STATE else None
+SEQLOCK = os.path.join(STATE, "seq.lock") if STATE else None
+
+
+def ev(kind, **kw):
+    """Append one event with this fake's sequence number. No-op without PILOT_STATE."""
+    if not LOG:
+        return
+    with open(SEQLOCK, "a+") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        try:
+            try:
+                with open(SEQ) as f:
+                    n = int(f.read().strip() or 0)
+            except Exception:
+                n = 0
+            n += 1
+            with open(SEQ, "w") as f:
+                f.write(str(n))
+            with open(LOG, "a") as f:
+                f.write(json.dumps({"seq": n, "ts": round(time.time(), 6), "pid": PID, "kind": kind, **kw},
+                                   ensure_ascii=False) + "\n")
+        finally:
+            fcntl.flock(lk, fcntl.LOCK_UN)
+
+
+def send(frame):
+    ev("frame", dir="out", frame=frame)
+    sys.stdout.write(json.dumps(frame, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def portal(fn):
+    if not STATE:  # no state dir: in-memory portal, nothing written
+        MEM_PORTAL.setdefault("clicks", {})
+        return fn(MEM_PORTAL)
+    with open(LOCK, "a+") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        try:
+            try:
+                with open(PORTAL) as f:
+                    st = json.load(f)
+            except Exception:
+                st = {"auth": False, "dl": "observed", "page": None, "clicks": {}}
+            st.setdefault("clicks", {})
+            res = fn(st)
+            with open(PORTAL + ".tmp", "w") as f:
+                json.dump(st, f)
+            os.replace(PORTAL + ".tmp", PORTAL)
+            return res
+        finally:
+            fcntl.flock(lk, fcntl.LOCK_UN)
+
+
+def govbr(obj):
+    return {"content": [{"type": "text", "text": "tab: 1\n\nGOVBR:" + json.dumps(obj, separators=(",", ":"),
+                                                                              ensure_ascii=False)}],
+            "isError": False}
+
+
+def classify(code):
+    m = re.search(r'const CHOICE_KEY = "(\w+)"', code)
+    if m:
+        return ("choice", m.group(1))
+    m = re.search(r'const TARGET_KEY = "(\w+)"', code)
+    if m:
+        return ("click", m.group(1))
+    if "const targets = findSearchTargets();" in code:  # SEARCH_TAIL only (server automation scripts)
+        return ("search", None)
+    if "entrar: cap(" in code:
+        return ("observe", None)
+    return None
+
+
+def do_observe(st):
+    if not st.get("auth"):
+        ev("observe", page=None, sign_in=True)
+        return {"o": "sign_in"}
+    if st.get("page") is None:
+        st["page"] = "home"
+    c = {k: 0 for k in KEYS}
+    c.update(PAGE_COUNTS.get(st["page"], {}))
+    ev("observe", page=st["page"], counts=c)
+    return {"o": "portal", "c": c}
+
+
+def do_click(st, target):
+    page = st.get("page")
+    if target == "shortcut" and page == "home":
+        st["page"] = "cnis"
+    elif target == "baixar" and page == "cnis":
+        st["page"] = "choices"
+    else:
+        ev("unexpected_click", target=target, page=page)
+        return {"k": "origin"}
+    ev("click", target=target, page=page, to=st["page"])
+    return {"k": "clicked"}
+
+
+def do_search(st):
+    # The portal's search box is only reachable from the home page; it lands on the CNIS page.
+    if st.get("page") != "home":
+        ev("unexpected_click", target="search", page=st.get("page"))
+        return {"k": "origin"}
+    st["page"] = "cnis"
+    ev("click", target="search", page="home", to="cnis")
+    return {"k": "clicked"}
+
+
+def do_choice(st, key):
+    if st.get("page") != "choices":
+        ev("unexpected_click", target="choice:" + key, page=st.get("page"))
+        return {"k": "origin"}
+    st["clicks"][key] = st["clicks"].get(key, 0) + 1
+    # dl: "observed" -> the browser reports a download; "unverified" and "inline" (an inline PDF, no download event)
+    # both answer d=false; only "inline" adds the inline marker to the choice_click event.
+    d = st.get("dl") == "observed"
+    inline = st.get("dl") == "inline"
+    ev("choice_click", key=key, d=d, clicks_after=dict(st["clicks"]), **({"inline": True} if inline else {}))
+    return {"k": "clicked", "d": d}
+
+
+def execute(args):
+    code = args.get("code", "")
+    kind = classify(code)
+    if kind is None:
+        ev("unknown_script", head=code[:80])
+        return {"content": [{"type": "text", "text": "Error: fake-browse: unclassified script"}], "isError": True}
+    name, val = kind
+    if name == "observe":
+        return govbr(portal(do_observe))
+    if name == "click" and val in ("shortcut", "baixar"):
+        return govbr(portal(lambda st: do_click(st, val)))
+    if name == "search":
+        return govbr(portal(do_search))
+    if name == "choice" and val in ("vc", "vcr", "ano"):
+        return govbr(portal(lambda st: do_choice(st, val)))
+    ev("unknown_script", head=code[:80])
+    return {"content": [{"type": "text", "text": "Error: fake-browse: unsupported marker"}], "isError": True}
+
+
+def tabs(args):
+    action = args.get("action")
+    if action == "new":
+        def fn(st):
+            st["page"] = None
+        portal(fn)
+        ev("tabs_new", id=args.get("id"), group=args.get("group"), url=args.get("url"))
+        return {"content": [{"type": "text", "text":
+                             "Opened tab 1 (group govbr) title CANARY_TITLE_7731 url "
+                             "https://meu.inss.gov.br/?t=CANARY_QUERY_7732"}], "isError": False}
+    if action == "close":
+        def fn(st):
+            st["page"] = None
+        portal(fn)
+        ev("tabs_close", id=args.get("id"), group=args.get("group"))
+        return {"content": [{"type": "text", "text": "closed"}], "isError": False}
+    ev("unknown_tabs_action", action=action)
+    return {"content": [{"type": "text", "text": "Error: unsupported tabs action"}], "isError": True}
+
+
+TOOLS = [
+    {"name": "tabs", "description": "Manage tabs (fake).", "inputSchema": {"type": "object"}},
+    {"name": "execute", "description": "Run code in a tab (fake).", "inputSchema": {"type": "object"}},
+]
+
+ev("start", argv=sys.argv[1:], pilot_state=STATE, pid=PID)
+sys.stderr.write("CANARY_STDERR_7733\n")
+sys.stderr.flush()
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    try:
+        msg = json.loads(raw)
+    except ValueError:
+        ev("bad_frame", raw=raw[:200])
+        continue
+    ev("frame", dir="in", frame=msg)
+    if "id" not in msg:  # notification: nothing to answer
+        continue
+    rid, method, params = msg["id"], msg.get("method"), msg.get("params") or {}
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": rid, "result": {
+            "protocolVersion": params.get("protocolVersion", "2025-06-18"),
+            "capabilities": {"tools": {}}, "serverInfo": {"name": "fake-browse", "version": "0"}}})
+    elif method == "tools/list":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"tools": TOOLS}})
+    elif method == "tools/call":
+        name, args = params.get("name"), params.get("arguments") or {}
+        if name == "execute":
+            result = execute(args)
+        elif name == "tabs":
+            result = tabs(args)
+        else:
+            result = {"content": [{"type": "text", "text": "Error: unknown tool"}], "isError": True}
+        send({"jsonrpc": "2.0", "id": rid, "result": result})
+    elif method == "ping":
+        send({"jsonrpc": "2.0", "id": rid, "result": {}})
+    else:
+        send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "method not found"}})

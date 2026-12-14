@@ -1,0 +1,29 @@
+[package]
+name = "govbr-mcp"
+version = "1.0.0-rc.5"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/p4cs-974/govbr-mcp"
+publish = false
+
+[dependencies]
+rmcp = { default-features = false, version = "3.13", features = ["server", "client", "macros", "transport-io", "transport-child-process"] }
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt", "io-std", "process", "time"] }
+unicode-normalization = "0.1"
+
+[features]
+e2e-portal = []
+
+# Keep the fast edit loop without storing full dependency debug information.
+[profile.dev]
+debug = 0
+
+[profile.release]
+strip = "symbols"
+
+[[test]]
+name = "automation_e2e"
+required-features = ["e2e-portal"]

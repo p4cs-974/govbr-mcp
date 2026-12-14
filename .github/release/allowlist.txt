@@ -1,0 +1,12 @@
+# Files in the release archive, one path per line, relative to the archive top folder.
+# The entry govbr-mcp is the binary (mode 0755), taken from the build output.
+# Every other entry is a repository file (mode 0644), copied from the working tree.
+# Parent folders are created with mode 0755. Nothing else goes in the archive.
+govbr-mcp
+README.md
+CHANGELOG.md
+SECURITY.md
+LICENSE
+assets/icon.svg
+docs/automation.md
+scripts/install.sh
