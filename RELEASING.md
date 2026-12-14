@@ -4,11 +4,13 @@
 
 ## Pré-condições
 
-- Pedro aprovou explicitamente o candidato e o commit que será publicado.
-- O laboratório automatizado de aceite de onboarding em Linux (`./tests/acceptance/run.sh` com `.tar.gz` e `.sha256` verificados e `--previous` para rollback real) passou com código `0` sem alterar configurações reais do usuário, substituindo a validação manual de onboarding por outra pessoa.
-- Os portões humanos e ao vivo seguem cumpridos separadamente: as conversas em linguagem natural no OpenCode foram revisadas; e a verificação ao vivo supervisionada por um titular no Meu INSS real (`meu.inss.gov.br` / `sso.acesso.gov.br`, incluindo `--automate-cnis` / `cnis_automation`, com login, 2FA, captcha/hCaptcha e consentimento exclusivamente humanos em navegador visível) foi concluída.
-- Os limites de escopo e termos de uso da revisão V1-09 estão respeitados e documentados (`docs/automation.md`): operação somente em navegador visível com login humano, nenhuma alegação de autorização expressa de órgãos públicos e nenhuma automação de serviços da Receita Federal (`cpf`, `fiscal`, `ir`).
-- A situação do relato privado de vulnerabilidades foi conferida (passo 6).
+Antes de executar os passos manuais abaixo, todas estas condições precisam estar cumpridas:
+
+- Aceite automatizado de onboarding em Linux (`./tests/acceptance/run.sh` com `.tar.gz` e `.sha256` verificados e `--previous` para rollback real) aprovado com código de saída `0` sem alterar configurações reais do usuário, substituindo a validação manual de onboarding por outra pessoa.
+- Aceite conversacional cego em PT-BR com **Claude Agent Sonnet 5.5 High** no binário empacotado via stdio concluído e revisado no candidato a ser publicado, substituindo a antiga revisão conversacional obrigatória no OpenCode (o OpenCode permanece apenas como compatibilidade opcional de cliente stdio).
+- Verificação ao vivo supervisionada por um titular no Meu INSS real (`meu.inss.gov.br` / `sso.acesso.gov.br`, incluindo `--automate-cnis` / `cnis_automation`, com login, 2FA, captcha/hCaptcha e consentimento exclusivamente humanos em navegador visível) concluída.
+- Limites de escopo e termos de uso da revisão V1-09 respeitados e documentados (`docs/automation.md`): operação somente em navegador visível com login humano, nenhuma alegação de autorização expressa de órgãos públicos e nenhuma automação de serviços da Receita Federal (`cpf`, `fiscal`, `ir`).
+- Situação do relato privado de vulnerabilidades conferida (passo 6) e aprovação explícita de Pedro para o candidato e o commit que serão publicados.
 
 ## 1. Conferir o commit aprovado
 
