@@ -153,7 +153,8 @@ const DOM_HELPERS: &str = r#"const LABELS = {
   vcr: "Vínculos, contribuições e remunerações",
   ano: "Contribuições por Ano Civil (a partir de 11/2019)"
 };
-const CLICKABLE = 'button,a[href],[role="button"],[role="link"],[role="menuitem"],[role="option"],[role="radio"],[role="tab"],[tabindex],input[type="button"],input[type="submit"],label';
+const CLICKABLE = 'button,a[href],[role="button"],[role="link"],[role="menuitem"],[role="option"],[role="radio"],[role="tab"],input[type="button"],input[type="submit"]';
+const CLICK_CANDIDATE = CLICKABLE + ',[tabindex],label';
 const norm = (s) => String(s ?? '').replace(/\s+/g, ' ').trim().toLocaleLowerCase('pt-BR');
 const NORM_LABELS = Object.fromEntries(Object.entries(LABELS).map(([k, v]) => [k, norm(v)]));
 function isVisible(el) {
@@ -162,6 +163,14 @@ function isVisible(el) {
   const style = getComputedStyle(el);
   if (!style || style.visibility === 'hidden' || style.visibility === 'collapse') return false;
   return el.getClientRects().length > 0;
+}
+function closestClickTarget(el) {
+  let target = el.closest(CLICK_CANDIDATE);
+  while (target && target.tagName === 'LABEL' && !target.control) {
+    target = target.parentElement?.closest(CLICK_CANDIDATE);
+  }
+  if (!target || (target.tagName !== 'LABEL' && !target.matches(CLICKABLE) && target.tabIndex < 0)) return null;
+  return target;
 }
 function findTextTargets(key) {
   const want = NORM_LABELS[key];
@@ -180,7 +189,7 @@ function findTextTargets(key) {
       }
     }
     if (hasSameChild) continue;
-    const target = el.closest(CLICKABLE) || el;
+    const target = closestClickTarget(el);
     if (!seen.has(target) && isVisible(target)) {
       seen.add(target);
       out.push(target);

@@ -184,6 +184,7 @@ Todas as respostas trazem os mesmos cinco campos:
 - **Sem leitura em telas de login e sem armazenamento de credenciais.** Cada leitura de página confere a origem primeiro, tanto no `govbr-mcp` quanto dentro de `page.evaluate`. O servidor não lê senhas, não salva cookies em disco, não acessa chaveiros do sistema e não toca no DOM das telas de login.
 - **Zero vazamento de conteúdo da página e isolamento de erros.** As respostas devolvem apenas os enums de estado (`status`, `screen`, `download`), `acted` e uma mensagem estática em português. Texto da página, DOM, URLs, títulos e logs do navegador nunca são devolvidos ao cliente nem gravados em `stderr`. A detecção de erros do Browse (`tab_lost`, `timed_out`, `busy`, `blocked navigate`) analisa somente a linha de erro do próprio Browse com `tab_id` escopado, ignorando linhas `Console:` ou `Page:` emitidas pela página.
 - **Parada imediata diante de incerteza.** Se um controle aparecer duplicado ou mudar durante a verificação (`ambiguous_control`), se a página não bater com nenhuma tela conhecida ou atingir o limite de 4 passos por chamada (`unrecognized_screen`), se a sessão expirar (`session_expired`) ou se a aba sumir (`tab_lost`), a automação para sem repetir cliques nem tentar adivinhar a próxima tela.
+- **Contagem de controles.** A automação conta apenas controles interativos: botões, links, papéis ARIA de controle, elementos focáveis (`tabindex` não negativo) e rótulos ligados a um controle. Um rótulo solto conta pelo controle que o contém. Um título ou breadcrumb com o mesmo texto e sem controle em volta fica fora da contagem.
 
 ### Prazos
 
@@ -259,10 +260,11 @@ Esta seção registra o enquadramento verificado em fontes públicas oficiais (s
 
 ## 7. Lacunas para aceitação ao vivo
 
-Nada disso foi testado contra o gov.br real. Confirme antes de liberar para uso:
+No Meu INSS real, em 14 de dezembro de 2026, a verificação confirmou os rótulos do atalho “Extrato de Contribuições (CNIS)”, do botão “Baixar Documento” e das três opções do extrato. O botão abriu o diálogo de opções na própria aba, sem nova aba nem pop-up. O mecanismo de download após selecionar uma opção segue sem verificação no portal.
 
-- **Rótulos e DOM reais.** Os textos “Entrar com gov.br”, “Extrato de Contribuições (CNIS)”, “Do que você precisa?”, “Baixar Documento”, os três nomes de opção e a marcação dos controles (incluindo eventuais links `javascript:` no Angular/PrimeNG) foram testados só com páginas sintéticas.
-- **“Baixar Documento”.** Confirme se ele só abre a lista de opções ou se também dispara um download sozinho. Se disparar, o `resume` baixaria sem escolha do usuário.
-- **Redirecionamento real de login.** Só `sso.acesso.gov.br` é permitido. Se o gov.br usar outro host durante o login, a automação para com `untrusted_origin` (falha fechada). Confirme a cadeia completa.
+Ainda falta confirmar no portal real:
+
+- **“Baixar Documento”.** Confirme se ele também dispara um download sozinho além de abrir o diálogo. Se disparar, o `resume` baixaria sem escolha do usuário.
+- **Redirecionamento real de login.** Só `sso.acesso.gov.br` é permitido. Se o gov.br usar outro host durante o login, a automação para com `untrusted_origin` (falha fechada). Em 14 de dezembro de 2026, o login com CPF, senha e verificação em duas etapas ficou todo em `sso.acesso.gov.br`. Os outros meios de entrada (banco, QR code, certificado digital) não foram testados.
 - **Mecanismo real de download.** Confirme se é `content-disposition: attachment`, `blob:` ou pop-up (PDFs abertos inline na própria aba ficam intencionalmente em `download_requested_unverified`). Se o download for lento, a janela de 6 s pode terminar antes.
 - **Pop-ups e visibilidade da janela.** Confirme que `stop` fecha eventuais pop-ups abertos pelo clique e que a janela aberta com `newWindow: true` aparece visível e fácil de achar para o usuário.
