@@ -368,6 +368,31 @@ O perfil de desenvolvimento mantém compilação incremental e omite informaçõ
 
 Confira o tamanho com `du -sh target`. Para liberar espaço sem recompilar as dependências, rode `cargo clean -p govbr-mcp` e depois `cargo build --locked`. O primeiro comando também remove o executável local. Reserve `cargo build --release --locked` para distribuição, pois cria outra árvore de compilação.
 
+## Aceite automatizado de onboarding (Linux)
+
+O repositório traz uma suíte automatizada em `./tests/acceptance/run.sh` (disponível apenas no checkout do repositório, fora do `.tar.gz` empacotado) para validar o onboarding de um pacote de release em Linux x86-64 sem depender de validação manual por outra pessoa. Veja os detalhes completos em [tests/acceptance/README.md](tests/acceptance/README.md).
+
+Com um `.tar.gz` verificado e o `.sha256` correspondente ao lado (ou indicados por `--sha256` / `--previous-sha256`), rode um único comando a partir da raiz do checkout:
+
+```sh
+./tests/acceptance/run.sh dist/govbr-mcp-1.0.0-rc.4-x86_64-unknown-linux-gnu.tar.gz
+```
+
+Para validar também o retorno real à versão anterior (`rollback`), passe `--previous`:
+
+```sh
+./tests/acceptance/run.sh dist/govbr-mcp-1.0.0-rc.4-x86_64-unknown-linux-gnu.tar.gz \
+  --previous dist/govbr-mcp-1.0.0-rc.3-x86_64-unknown-linux-gnu.tar.gz
+```
+
+- **Isolamento e segurança:** o runner confere o nome do pacote e o SHA-256 antes de extrair qualquer byte, roda sem privilégios dentro de um sandbox `bwrap` (bubblewrap) sem rede (apenas `lo`) e sem acesso de escrita ao ambiente real, e confere por hash antes e depois que `~/.claude/settings*.json`, `mcpServers` em `~/.claude.json`, `~/.codex/config.toml` e `~/.local/opt/govbr-mcp` permaneceram intocados.
+- **Saídas e códigos de saída:** grava o resumo em português (`report.md`, também impresso no terminal) e o relatório estruturado (`report.json`, além de `plan.json`, `results.jsonl`, `summary.json` e `logs/`). Códigos de saída: `0` (aprovado; checks ignorados são permitidos), `1` (reprovado, execução incompleta ou mudança na configuração do usuário), `2` (uso incorreto), `3` (checksum ou nome de pacote bloqueado antes da extração), `4` (requisito obrigatório ausente no host ou arquitetura diferente de x86-64) e `5` (erro de infraestrutura, falha ao iniciar o sandbox ou tempo esgotado).
+- **O que é real, simulado ou ignorado:** cada check registra o campo `mode` no relatório:
+  - **Real:** instalação, `rollback` (com `--previous`), `uninstall` e `doctor` sob PTY; registro real no Claude Code e na Codex CLI quando presentes no host (sem chamadas de modelo); servidor MCP real via stdio; `pdftotext` quando presente; e diálogo Zenity real via Broadway (`gtk4-broadwayd`/`broadwayd`) quando disponível no host.
+  - **Simulado:** Browse falso (`fakes/browse`) para o handoff da automação em portal sintético controlado (`E2`), PDF sintético do CNIS no seletor com o servidor real (`F1`) e fallback de Zenity (`fakes/zenity`) quando não há Broadway no host.
+  - **Ignorado:** clientes opcionais (`claude`, `codex`) ausentes ou desabilitados com `--clients`, `pdftotext` ausente (`F1`) ou `B0.install_previous` quando `--previous` não é informado.
+- **Limites preservados:** este laboratório automatizado valida o onboarding sem depender de validação manual por outra pessoa, mas **não** substitui a verificação ao vivo supervisionada por um titular no Meu INSS real (`meu.inss.gov.br` / `sso.acesso.gov.br`, incluindo `--automate-cnis` / `cnis_automation`, com login, 2FA, captcha/hCaptcha e consentimento exclusivamente humanos em navegador visível), nem dispensa a revisão de conversas em linguagem natural no OpenCode, os limites da revisão V1-09 (projeto não oficial, sem autorização expressa de órgãos públicos e sem automação da Receita Federal em `cpf`, `fiscal` e `ir`) e a aprovação explícita do mantenedor antes de qualquer publicação.
+
 ## Licença
 
 Este projeto usa a licença MIT. Veja [LICENSE](LICENSE).

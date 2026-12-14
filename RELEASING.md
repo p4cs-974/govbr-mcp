@@ -4,8 +4,9 @@
 
 ## Pré-condições
 
-- Pedro aprovou o candidato e o commit que será publicado.
-- Os portões humanos dos checklists V1-06, V1-07 e V1-08 foram cumpridos: uma segunda pessoa (não desenvolvedora) instalou o candidato sem Rust, configurou o cliente e rodou a jornada em português com cancelamento; as conversas no OpenCode foram revisadas; e a jornada autenticada de um titular no Meu INSS real (incluindo verificação de `--automate-cnis` / `cnis_automation`) foi concluída.
+- Pedro aprovou explicitamente o candidato e o commit que será publicado.
+- O laboratório automatizado de aceite de onboarding em Linux (`./tests/acceptance/run.sh` com `.tar.gz` e `.sha256` verificados e `--previous` para rollback real) passou com código `0` sem alterar configurações reais do usuário, substituindo a validação manual de onboarding por outra pessoa.
+- Os portões humanos e ao vivo seguem cumpridos separadamente: as conversas em linguagem natural no OpenCode foram revisadas; e a verificação ao vivo supervisionada por um titular no Meu INSS real (`meu.inss.gov.br` / `sso.acesso.gov.br`, incluindo `--automate-cnis` / `cnis_automation`, com login, 2FA, captcha/hCaptcha e consentimento exclusivamente humanos em navegador visível) foi concluída.
 - Os limites de escopo e termos de uso da revisão V1-09 estão respeitados e documentados (`docs/automation.md`): operação somente em navegador visível com login humano, nenhuma alegação de autorização expressa de órgãos públicos e nenhuma automação de serviços da Receita Federal (`cpf`, `fiscal`, `ir`).
 - A situação do relato privado de vulnerabilidades foi conferida (passo 6).
 

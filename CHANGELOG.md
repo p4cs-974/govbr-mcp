@@ -2,6 +2,10 @@
 
 ## [Não publicado]
 
+### Adicionado
+
+- **Aceite automatizado de onboarding (Linux):** laboratório em `tests/acceptance/run.sh` que substitui a validação manual de onboarding por terceiros, executando instalação, `doctor`, registro em clientes, jornada guiada e automatizada do CNIS em portal sintético, seletor de PDF, `rollback` (`--previous`), `uninstall` e checagem de vazamentos em sandbox `bwrap` sem rede, com verificação de invariância das configurações reais do usuário e relatórios em PT-BR (`report.md`) e JSON (`report.json`).
+
 ### Segurança e comportamento
 
 - **F1 (confirmação local de salários):** a opção `vinculos_contribuicoes_remuneracoes` só é clicada depois de um Sim seu numa janela local do Zenity na sua tela. `salary_confirmed=true` sozinho não basta. Cada chamada pergunta de novo, nada fica guardado, e a tela de escolha é conferida outra vez antes do clique. Sem Sim, nada é clicado. Novos status: `salary_consent_declined` (Não, janela fechada ou tempo esgotado) e `salary_consent_unavailable` (sem ambiente gráfico, sem Zenity ou falha do diálogo).
@@ -40,7 +44,7 @@
 ### Pendências antes da publicação
 
 - Aprovação do candidato por Pedro.
-- Instalação do binário sem Rust por uma segunda pessoa, configurando cliente e executando a jornada em português com cancelamento.
+- Execução aprovada do laboratório automatizado de aceite de onboarding em Linux (`./tests/acceptance/run.sh` com o pacote verificado e `--previous` para rollback), substituindo a dependência de teste manual por terceiros.
 - Conversas em linguagem natural no OpenCode.
 - Verificação autenticada por um titular no Meu INSS real (incluindo o fluxo opt-in `--automate-cnis`).
 - Primeira execução real do CI no GitHub.

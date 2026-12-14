@@ -74,7 +74,7 @@ jobs:
           test "$size" -le 25
 
       - name: Shell syntax check
-        run: bash -n scripts/install.sh scripts/install_test.sh .github/release/package.sh .github/release/package_test.sh
+        run: bash -n scripts/install.sh scripts/install_test.sh .github/release/package.sh .github/release/package_test.sh tests/acceptance/run.sh
 
       - name: Packaging self-test (offline, synthetic archives)
         run: .github/release/package_test.sh
@@ -84,6 +84,93 @@ jobs:
 
       - name: Package release archive and check its contents
         run: .github/release/package.sh target/release/govbr-mcp dist
+
+      # Full bwrap execution is skipped in CI: ubuntu-24.04 AppArmor restricts unprivileged userns
+      # without host privilege changes, and we never weaken sandbox isolation (--no-sandbox).
+      - name: Acceptance runner static and preflight checks
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          trap 'rm -rf -- "$tmp"' EXIT
+
+          # 1. Exact executable modes
+          test -x tests/acceptance/run.sh
+          test -x tests/acceptance/fakes/browse
+          test -x tests/acceptance/fakes/zenity
+
+          # 2. Python 3 syntax (no __pycache__ written into checkout)
+          /usr/bin/python3 -B -I - tests/acceptance/inner.py tests/acceptance/lib/*.py \
+            tests/acceptance/fakes/browse tests/acceptance/fakes/zenity <<'PY'
+          import ast, pathlib, sys
+          for path in sys.argv[1:]:
+              ast.parse(pathlib.Path(path).read_text(encoding="utf-8"), filename=path)
+          PY
+
+          # 3. Portability guard
+          if grep -rnE '/home/[A-Za-z0-9._-]+|govbr-mcp-evidence' tests/acceptance/; then
+            echo "forbidden local path in tests/acceptance/" >&2
+            exit 1
+          else
+            test $? -eq 1
+          fi
+          test -z "$(find tests/acceptance -type d -name __pycache__)"
+
+          # 4. CLI help and unknown-flag preflight
+          ./tests/acceptance/run.sh --help >/dev/null
+          rc=0
+          ./tests/acceptance/run.sh dummy.tar.gz --unknown-ci-flag >/dev/null 2>&1 || rc=$?
+          test "$rc" -eq 2
+
+          # 5. Fail-closed checksum rejection before extraction/bwrap
+          archives=(dist/govbr-mcp-*.tar.gz)
+          test "${#archives[@]}" -eq 1
+          test -f "${archives[0]}"
+          orig=${archives[0]}
+          base=$(basename -- "$orig")
+          cp -- "$orig" "$tmp/$base"
+          cp -- "$orig.sha256" "$tmp/$base.sha256"
+          /usr/bin/python3 -B -I - "$tmp/$base" <<'PY'
+          import sys
+          with open(sys.argv[1], "r+b") as fh:
+              b = fh.read(1)
+              assert len(b) == 1
+              fh.seek(0)
+              fh.write(bytes([b[0] ^ 0xFF]))
+          PY
+          rc=0
+          ./tests/acceptance/run.sh "$tmp/$base" --out "$tmp/out" >/dev/null || rc=$?
+          test "$rc" -eq 3
+          test -f "$tmp/out/report.json"
+          test ! -e "$tmp/out/logs"
+          /usr/bin/python3 -B -I - "$tmp/out/report.json" <<'PY'
+          import json, sys
+          report = json.load(open(sys.argv[1], encoding="utf-8"))
+          assert report["outcome"] == "blocked", report
+          assert report["exit_code"] == 3, report
+          assert report["verdict"] == "FAIL", report
+          PY
+
+          # 6. Synthetic CNIS PDF generation + pdftotext check
+          /usr/bin/python3 -B -I - tests/acceptance/lib "$tmp/cnis.pdf" <<'PY'
+          import sys
+          sys.path.insert(0, sys.argv[1])
+          import synthpdf
+          meta = synthpdf.write_cnis_pdf(sys.argv[2])
+          assert meta["pages"] == 3, meta
+          PY
+          pdftotext "$tmp/cnis.pdf" "$tmp/cnis.txt"
+          /usr/bin/python3 -B -I - "$tmp/cnis.txt" <<'PY'
+          import pathlib, sys
+          txt = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+          assert "CNIS" in txt, "missing CNIS marker"
+          assert "Extrato Previdenci" in txt, "missing Extrato Previdenci marker"
+          assert txt.count("\f") == 3, f"expected 3 pages, got {txt.count(chr(12))}"
+          PY
+
+          # 7. Confirm dist/ is untouched and checkout stays clean
+          (cd dist && sha256sum -c ./*.sha256 >/dev/null)
+          test -z "$(find tests/acceptance -type d -name __pycache__)"
+          test -z "$(git status --porcelain)"
 
       - name: Upload release archive (7 days)
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

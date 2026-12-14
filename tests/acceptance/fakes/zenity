@@ -1,0 +1,75 @@
+#!/usr/bin/python3 -I
+"""Simulated zenity for the acceptance runner (tests/acceptance/README.md). Never draws anything; used only when no Broadway display is
+available (or with --display simulated).
+
+Directive: $FAKE_ZENITY_STATE/directive.json = {"question": "yes"|"no", "file": "cancel"|"<absolute path>"}.
+Fail closed: a missing or unreadable directive, a missing FAKE_ZENITY_STATE, or any unknown value means question "no"
+and file "cancel".
+
+  --question        exit 0 for "yes", exit 1 for "no"; prints nothing.
+  --file-selection  "cancel": exit 1, prints nothing. "<absolute path>": prints the path and a newline, exit 0.
+  any other mode    exit 1, prints nothing (fail closed).
+
+Each call appends one JSON line to $FAKE_ZENITY_STATE/zenity.jsonl: mode, answer, exit code, argv length. It never logs
+argv text. Without FAKE_ZENITY_STATE nothing is logged.
+usage (as the server calls it): zenity --question --default-cancel ... | zenity --file-selection --file-filter=...
+"""
+import json
+import os
+import sys
+import time
+
+STATE = os.environ.get("FAKE_ZENITY_STATE", "")
+
+
+def directive():
+    """(question, file) from the directive file, failing closed to ("no", "cancel")."""
+    closed = ("no", "cancel")
+    if not STATE:
+        return closed
+    try:
+        with open(os.path.join(STATE, "directive.json"), encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return closed
+    if not isinstance(data, dict):
+        return closed
+    question = data.get("question")
+    file_answer = data.get("file")
+    if question not in ("yes", "no"):
+        question = "no"
+    if not isinstance(file_answer, str) or not (file_answer == "cancel" or os.path.isabs(file_answer)):
+        file_answer = "cancel"
+    return question, file_answer
+
+
+def log(mode, answer, code, argv_len):
+    if not STATE:
+        return
+    line = {"ts": round(time.time(), 6), "pid": os.getpid(), "mode": mode, "answer": answer, "exit": code,
+            "argv_len": argv_len}
+    with open(os.path.join(STATE, "zenity.jsonl"), "a", encoding="utf-8") as f:
+        f.write(json.dumps(line) + "\n")
+
+
+def main():
+    args = sys.argv[1:]
+    question, file_answer = directive()
+    if "--question" in args:
+        code = 0 if question == "yes" else 1
+        log("question", question, code, len(args))
+        return code
+    if "--file-selection" in args:
+        if file_answer == "cancel":
+            log("file_selection", "cancel", 1, len(args))
+            return 1
+        sys.stdout.write(file_answer + "\n")
+        sys.stdout.flush()
+        log("file_selection", "path", 0, len(args))
+        return 0
+    log("unknown", None, 1, len(args))
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
