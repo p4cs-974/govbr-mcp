@@ -1956,6 +1956,7 @@ fn e2e_cancel_mid_download_then_download_again_does_not_click() {
     }));
     // rmcp suppresses the wire response for a cancelled request, while server.rs invokes
     // automation.cancelled() (Status::Cancelled, leaving the tab open instead of stopping).
+    // The next status call reports cancelled, with the screen and download recorded at the cancel.
     assert!(
         h.wire()
             .try_wait_response(cancelled_id, Duration::from_millis(1200))
@@ -1966,9 +1967,16 @@ fn e2e_cancel_mid_download_then_download_again_does_not_click() {
 
     let status_after = h.call_automation(json!({ "action": "status" }));
     assert_ne!(status_after["status"], "stopped");
-    assert_eq!(status_after["status"], "download_requested_unverified");
+    assert_eq!(status_after["status"], "cancelled", "{status_after}");
     assert_eq!(status_after["screen"], "choices");
     assert_eq!(status_after["download"], "requested_unverified");
+    assert_eq!(status_after["acted"], false);
+    assert!(
+        status_after["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("pode ter acontecido")),
+        "{status_after}"
+    );
 
     let again = h.call_automation(json!({
         "action": "download",
@@ -2105,9 +2113,16 @@ fn e2e_status_and_cancel_while_salary_consent_open_preserves_session_and_does_no
 
     let status_after = h.call_automation(json!({ "action": "status" }));
     assert_ne!(status_after["status"], "stopped");
-    assert_eq!(status_after["status"], "choice_required");
+    assert_eq!(status_after["status"], "cancelled", "{status_after}");
     assert_eq!(status_after["screen"], "choices");
     assert_eq!(status_after["download"], "none");
+    assert_eq!(status_after["acted"], false);
+    assert!(
+        status_after["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("Nenhum download foi pedido nesta sessão")),
+        "{status_after}"
+    );
     assert_eq!(h.server.state.lock().unwrap().download_requests, 0);
 
     // Cancel during consent must NOT set the latch: a subsequent download re-prompts and succeeds.
