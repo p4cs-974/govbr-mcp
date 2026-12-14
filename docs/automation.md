@@ -15,7 +15,7 @@ Interface e runbook da ferramenta `cnis_automation`: parâmetros, resposta, flux
 - algo que escolhe o tipo de extrato por você;
 - algo que abre endereços arbitrários, confere o PDF ou prova que o arquivo foi salvo.
 
-**Sem a flag, nada muda.** `search_services`, `open_service` (com ou sem `--browse`), `guide_cnis`, `cnis_summary` com `--cnis-pdf` ou `--pick-cnis` funcionam como antes. Quando `--automate-cnis` está ativo, `cnis_automation` é o caminho principal do CNIS e `guide_cnis` permanece disponível como fallback manual. O seletor local de PDF (`--pick-cnis`) continua separado e opcional: a automação não usa esse PDF.
+**Sem a flag, nada muda.** `search_services`, `open_service` (com ou sem `--browse`), `guide_cnis`, `cnis_summary` com `--cnis-pdf` ou `--pick-cnis` funcionam como antes. Quando `--automate-cnis` está ativo, `cnis_automation` é o caminho principal do CNIS e `guide_cnis` permanece disponível como fallback manual. O seletor local de PDF (`--pick-cnis`) continua separado e opcional: a automação não usa esse PDF. Na etapa `login` do `guide_cnis`, o ponto de partida é o botão “Entrar com gov.br” e a conclusão é a tela “Do que você precisa?”. Os textos falam com você e chamam o assistente de “o agente”.
 
 ### Ativação e configuração do cliente
 
@@ -76,9 +76,9 @@ Todas as respostas trazem os mesmos cinco campos:
 |---|---|---|
 | `status` | ver tabela dos 22 status abaixo | Situação desta chamada. |
 | `screen` | `none`, `sign_in`, `portal_sign_in`, `home`, `cnis`, `choices`, `blank`, `untrusted`, `unknown` | Última classe de tela observada nesta sessão. `none` se nenhuma foi observada. |
-| `download` | `none`, `requested_unverified`, `observed` | Situação do download nesta sessão (ou estado travado da escolha em `download_already_requested`). |
+| `download` | `none`, `requested_unverified`, `observed` | Situação do download nesta sessão (ou estado travado da escolha em `download_already_requested`). Em `stop`, mostra o download da sessão encerrada. |
 | `acted` | `true` ou `false` | `true` só se esta chamada clicou, digitou, abriu ou fechou algo no navegador. |
-| `message` | texto fixo em português | Mensagem estática escolhida pelo `status`. Nunca contém dados da página. |
+| `message` | texto fixo em português | Mensagem estática escolhida pelo `status` e, em `stopped` e `cancelled`, também pelo `download`. Nunca contém dados da página. |
 
 #### Valores de `screen` (9 valores)
 
@@ -113,21 +113,21 @@ Todas as respostas trazem os mesmos cinco campos:
 | `salary_consent_declined` | Você respondeu Não na confirmação local de salários (Zenity), fechou a janela ou o prazo de 90 s acabou. Nada foi clicado e a opção não fica travada. |
 | `salary_consent_unavailable` | A confirmação local não pôde abrir (sem ambiente gráfico, sem Zenity ou falha do diálogo). Nada foi clicado e a opção não fica travada. |
 | `choice_not_ready` | Pedido de `download`, mas a tela de escolha não está aberta agora. Nada foi clicado. Chame `resume`. |
-| `download_observed` | Clicamos na opção e o navegador sinalizou um download na janela de 6 s. Não prova que o arquivo foi salvo. |
-| `download_requested_unverified` | Clicamos na opção, mas não vimos sinal de download em 6 s. Confira os downloads do navegador. |
-| `download_already_requested` | Essa escolha já foi pedida neste processo, ou outro download já foi pedido nesta sessão. Nada foi clicado. |
+| `download_observed` | Clicamos na opção e o navegador sinalizou um download na janela de 6 s. Não prova que o arquivo foi salvo. Só chame `stop` quando o usuário tiver o PDF ou pedir para encerrar. |
+| `download_requested_unverified` | Clicamos na opção, mas não vimos sinal de download em 6 s. Confira os downloads do navegador e a janela do `govbr-mcp`, onde o PDF pode ter aberto num visualizador. Deixe essa janela aberta; só chame `stop` quando o usuário tiver o PDF ou pedir para encerrar. |
+| `download_already_requested` | Um download já foi pedido nesta sessão, ou esta escolha já foi pedida numa sessão anterior deste processo. Nada foi clicado. Confira os downloads e a janela do `govbr-mcp`, onde o PDF pode ter aberto num visualizador. Deixe a janela aberta e não peça outro download. |
 | `ambiguous_control` | Um controle esperado aparece mais de uma vez ou mudou entre a checagem e o clique. Nada foi clicado nele. |
 | `unrecognized_screen` | Página do portal desconhecida, conjunto parcial de opções ou limite de 4 passos por chamada atingido. |
 | `untrusted_origin` | A aba saiu das origens permitidas, ficou em branco após bloqueio, ou o próximo controle levaria para fora delas (nada foi clicado nele). `screen` é `untrusted` ou `blank`. |
 | `tab_lost` | A janela ou aba aberta pelo `govbr-mcp` foi fechada e a sessão foi limpa. |
 | `timed_out` | Uma operação no navegador passou do prazo. A sessão continua aberta; chame `resume` ou confira a janela. |
 | `failed` | Erro inesperado do navegador. A sessão continua; chame `resume` ou reinicie com `stop` e `start`. |
-| `stopped` | `stop` concluído (pediu ao navegador para fechar o grupo de abas e encerrou o processo filho do Browse). Repetir `stop` devolve `stopped` com `acted: false`. |
-| `cancelled` | A chamada foi cancelada pelo cliente antes do fim. A sessão e a janela continuam abertas; chame `resume`. `acted` é sempre `false` (não indica se houve clique antes do cancelamento). |
+| `stopped` | `stop` concluído (pediu ao navegador para fechar o grupo de abas e encerrou o processo filho do Browse). `download` traz o download da sessão encerrada, e `status` depois do stop devolve `stopped` com esse mesmo download. Repetir `stop` devolve `stopped` com `acted: false` e mantém o download. |
+| `cancelled` | A chamada foi cancelada pelo cliente antes do fim. Nenhuma resposta é enviada para ela. A próxima chamada `status` devolve `cancelled` com a tela e o download registrados no cancelamento, até outra chamada atualizar a situação. A sessão e a janela continuam abertas; chame `resume`. `acted` é sempre `false` (não indica se houve clique antes do cancelamento). Se `download` não for `none`, o clique pode ter acontecido: não repita o download. |
 
 ### O que cada ação faz e chamadas repetidas
 
-- **`start`**: se não há sessão ativa, inicia o `browse mcp`, abre `https://meu.inss.gov.br/` em uma janela própria e visível (`newWindow: true`, `keepOpen: true`) e executa o mesmo loop de `resume`. Se já há sessão com a aba aberta, comporta-se como `resume` e não abre uma segunda aba.
+- **`start`**: se não há sessão ativa, inicia o `browse mcp`, abre `https://meu.inss.gov.br/` em uma janela própria do `govbr-mcp`, visível e separada das abas do usuário (`newWindow: true`, `keepOpen: true`) e executa o mesmo loop de `resume`. Se já há sessão com a aba aberta, comporta-se como `resume` e não abre uma segunda aba.
   - **Abertura interrompida (`opened: false`)**: se o `start` for cancelado antes de `tabs new` terminar, a sessão permanece registrada sem aba aberta (`opened: false`); o próximo `start` (ou `resume`) reabre a aba reutilizando o mesmo processo `browse mcp`.
   - **Timeout na abertura (`open()`)**: se `tabs new` / abertura da página exceder o prazo (`timed_out`), a sessão é **mantida** aberta para evitar deixar uma janela real órfã; chame `resume` ou confira a janela. Em falha de protocolo na abertura, o `govbr-mcp` fecha a aba (prazo de 2–3 s) e descarta a sessão; em `browser_unavailable` ou `tab_lost`, descarta a sessão imediatamente.
 - **`resume`**: observa a tela atual e avança no máximo **4 passos por chamada** (`MAX_RESUME_STEPS = 4`). Em cada passo, observa a página e faz no máximo uma ação (clicar em “Extrato de Contribuições (CNIS)”, buscar `CNIS` no campo “Do que você precisa?” ou clicar em “Baixar Documento”). Cada alvo de navegação (atalho, busca, “Baixar Documento”) é clicado **no máximo uma vez por chamada** (trava por chamada). Para na primeira tela que precisa de você ou da sua escolha. Nunca escolhe o extrato. Se `session.download` já não for `none` na sessão atual, não navega de novo.
@@ -137,11 +137,11 @@ Todas as respostas trazem os mesmos cinco campos:
     2. **Por escolha, durante o processo:** a mesma `choice` não é clicada de novo enquanto o processo do `govbr-mcp` estiver vivo, mesmo depois de `stop`, de um novo `start`, de `tab_lost` ou de cancelamento durante o clique. **Uma escolha diferente, em sessão nova (após `stop` ou `tab_lost`), é permitida**, porque a recusa por trava de processo devolve `download_already_requested` sem contaminar `session.download` da nova sessão.
     3. **Quando a trava NÃO é gravada (ou é desfeita):** recusa (`salary_consent_declined`), indisponibilidade (`salary_consent_unavailable`), cancelamento do diálogo Zenity ou mudança de tela após o Zenity **nunca** gravam a trava. Após registrar a trava para o clique, ela só é desfeita quando há prova de que não houve clique: `ambiguous_control` (`NotUnique`), alvo que sairia das origens permitidas (`untrusted_origin` / `UntrustedTarget`) ou `WrongOrigin` antes do clique. Reiniciar o processo do `govbr-mcp` zera as travas em memória.
 - **`status`**: lê o último snapshot conhecido da sessão **sem esperar a trava de outra chamada em andamento** e sem tocar no navegador (`acted: false`). Nunca retorna `busy`, inclusive enquanto outra chamada no navegador ou o diálogo local do Zenity (até 95 s) está aberto. Não reobserva o navegador; para reobservar após uma pausa ou cancelamento, use `resume`.
-- **`stop`**: fecha o grupo de abas criado pelo `govbr-mcp` (a aba e eventuais pop-ups abertos pelo clique) e encerra o processo filho do `browse mcp` iniciado pelo servidor, apagando a sessão. Repetir `stop` sem sessão ativa continua devolvendo `stopped` (`acted: false`). Quando o cliente MCP fecha a entrada padrão (`stdin`), o servidor também encerra a sessão (ver limite em Prazos).
+- **`stop`**: fecha o grupo de abas criado pelo `govbr-mcp` (a aba e eventuais pop-ups abertos pelo clique) e encerra o processo filho do `browse mcp` iniciado pelo servidor, apagando a sessão. Com sessão ativa, `acted` é `true` e `download` mostra o download da sessão encerrada (`none` se nada foi pedido). `status` depois do stop devolve `stopped` com esse download. Repetir `stop` sem sessão ativa devolve `stopped` com `acted: false` e o mesmo download. O aviso para não repetir o download só aparece quando um download foi pedido na sessão encerrada. Quando o cliente MCP fecha a entrada padrão (`stdin`), o servidor também encerra a sessão (ver limite em Prazos).
 
 ## 3. Passo a passo da jornada e confirmação local de salários
 
-1. **`start`**: abre `https://meu.inss.gov.br/` em janela visível e isolada do `govbr-mcp` (nunca headless ou desassistida). Se o portal pedir login, devolve `sign_in_required` (`screen: sign_in` ou `portal_sign_in`).
+1. **`start`**: abre `https://meu.inss.gov.br/` numa janela própria do `govbr-mcp`, visível e separada das abas do usuário (nunca headless ou desassistida). A automação não vê nem usa uma aba que você já tenha aberto no Meu INSS; nessa janela nova, pode ser preciso entrar de novo. Se preferir seguir na sua própria aba, use `guide_cnis`. Se o portal pedir login, devolve `sign_in_required` (`screen: sign_in` ou `portal_sign_in`).
 2. **Entrada manual no gov.br (`sign_in_required` / `session_expired`)**: quando a aba cai na tela de login (`sso.acesso.gov.br` ou botão “Entrar com gov.br”), a automação para. Somente você (humano) digita senha, código de segundo fator (2FA), resolve captcha/hCaptcha e confirma consentimento diretamente na janela visível controlada por você. Nenhum script lê, toca ou contorna telas de login ou captchas.
    - Em páginas públicas iniciais que mostram simultaneamente o atalho do CNIS e o botão “Entrar com gov.br”, a sessão ainda não é marcada como autenticada (`authenticated_seen` só é marcado quando `c.entrar == 0` junto ao conteúdo do portal), evitando falso `session_expired` no primeiro login.
    - Se a sessão já esteve autenticada e voltar para o login, o status é `session_expired`; entre de novo na janela e peça ao agente para chamar `resume`.
@@ -168,12 +168,12 @@ Todas as respostas trazem os mesmos cinco campos:
    Se a confirmação não estiver disponível, você pode clicar sozinho em "Vínculos, contribuições e remunerações" na janela aberta pelo `govbr-mcp`. Nesse caso, o agente não chama `download` de novo.
 6. **Download observado vs. não verificado (janela de 6 s)**:
    - **`download_observed`** (`download: "observed"`): dentro da janela de **6 s**, o Browse capturou uma resposta HTTP **2xx** com `content-disposition: attachment`, ou o gancho temporário na página detectou um download de PDF (`blob:` ou `data:application/pdf`). Respostas fora de `2xx` e visualizadores de PDF inline na própria aba (`content-type: application/pdf` sem `content-disposition: attachment`) **não** contam como `observed`.
-   - **`download_requested_unverified`** (`download: "requested_unverified"`): o clique na opção foi executado, mas nenhum desses sinais apareceu em 6 s (pode ser download lento, PDF aberto inline na própria aba ou ausência de download). Isso não prova falha nem sucesso. O agente pede para você conferir localmente, na lista de downloads do navegador ou na pasta de downloads, se o PDF chegou. Ele não afirma que o download foi concluído, não chama `download` de novo e não usa `stop` e `start` para tentar outra vez, porque o clique já foi feito. Se o PDF não estiver lá, você pode clicar na opção sozinho, na janela aberta pelo `govbr-mcp`.
+   - **`download_requested_unverified`** (`download: "requested_unverified"`): o clique na opção foi executado, mas nenhum desses sinais apareceu em 6 s (pode ser download lento, PDF aberto inline na própria aba ou ausência de download). Isso não prova falha nem sucesso. O agente pede para você conferir localmente, na lista de downloads do navegador, na pasta de downloads ou na janela do `govbr-mcp`, se o PDF chegou. Nessa janela, o PDF pode ter aberto num visualizador; nesse caso, você salva o arquivo por ali. Ele não afirma que o download foi concluído, não chama `download` de novo e não usa `stop` e `start` para tentar outra vez, porque o clique já foi feito. Se o PDF não estiver em nenhum desses lugares, você pode clicar na opção sozinho, na janela aberta pelo `govbr-mcp`. Deixe essa janela aberta: o agente só chama `stop` quando você disser que já tem o PDF ou pedir para encerrar.
 
    Limites importantes do download:
    - Nenhum dos dois status prova que o arquivo foi gravado em disco, nem atesta origem, titularidade ou autenticidade do PDF.
    - O `govbr-mcp` nunca lê `~/Downloads` automaticamente. Para a conferência opcional do arquivo baixado, inicie o servidor com `--pick-cnis` ou `--cnis-pdf` e use `cnis_summary`.
-7. **`stop`**: fecha o grupo de abas criado pelo `govbr-mcp` e encerra o processo filho do Browse.
+7. **`stop`**: fecha o grupo de abas criado pelo `govbr-mcp` e encerra o processo filho do Browse. Chame `stop` quando você tiver o PDF ou pedir para encerrar; antes disso, deixe a janela aberta para você conferir ou clicar sozinho.
 
 ## 4. Limites de segurança, privacidade e prazos
 
@@ -201,7 +201,7 @@ Pior caso de `start` (com launch, open e 4 passos): `20 + 20 + 4 × (11 + 15) = 
 
 Configure o tempo limite de chamada do cliente MCP em **pelo menos 180 s**.
 
-- **Cancelamento pelo cliente.** Cancelar uma chamada no cliente é seguro: a sessão e a janela do navegador continuam abertas, e o status interno registra `cancelled` (com `acted: false`, preservando `screen` e `download` do último snapshot). Depois, chame `resume` para reobservar a tela atual antes de agir.
+- **Cancelamento pelo cliente.** Cancelar uma chamada no cliente é seguro: a sessão e a janela do navegador continuam abertas, e nenhuma resposta tardia é enviada para a chamada cancelada. A próxima chamada `status` devolve `cancelled` (com `acted: false`), com a tela e o download registrados no cancelamento, até outra chamada atualizar a situação. Depois, chame `resume` para reobservar a tela atual antes de agir. Se `download` não for `none`, não repita o download.
 - **Uma chamada por vez.** Ações que mexem no navegador retornam `busy` enquanto outra chamada roda; `action: "status"` nunca espera e nunca retorna `busy`.
 - **Encerramento no fim de `stdin`.** Quando o cliente fecha a entrada padrão, o servidor tenta fechar o grupo de abas do `govbr-mcp` (limite de 3 s). Ressalva: se outra chamada estiver segurando a trava da sessão naquele exato momento, o fechamento do grupo de abas no encerramento é pulado e a janela pode permanecer aberta no navegador.
 
@@ -237,7 +237,8 @@ Esta seção registra o enquadramento verificado em fontes públicas oficiais (s
 | `browser_unavailable` | `browse` ausente no `PATH`, relay/navegador desconectado ou falha ao iniciar. | Confira `browse status` e a conexão do navegador; depois chame `start` de novo. |
 | `not_started` | `resume` ou `download` sem sessão ativa. | Chame `start`. |
 | `busy` | Outra ação que mexe no navegador (ou Zenity) está em andamento neste servidor. | Chame `status` para ler o último estado sem bloquear, espere terminar e depois chame `resume`. |
-| `timed_out`, `failed`, `ambiguous_control`, `choice_not_ready`, `cancelled` | Prazo excedido, erro inesperado, controle duplicado/alterado, tela errada ou chamada cancelada. A sessão continua aberta. | Chame `resume` para reobservar a tela atual; se `failed` persistir, confira a janela ou reinicie com `stop` e `start`. |
+| `timed_out`, `failed`, `ambiguous_control`, `choice_not_ready` | Prazo excedido, erro inesperado, controle duplicado/alterado ou tela errada. A sessão continua aberta. | Chame `resume` para reobservar a tela atual; se `failed` persistir, confira a janela ou reinicie com `stop` e `start`. |
+| `cancelled` | Chamada cancelada pelo cliente antes do fim. A sessão continua aberta. | Chame `status` para ver o registro do cancelamento e depois `resume` para reobservar a tela. Se `download` não for `none`, não repita o download. |
 | `tab_lost` | A janela ou aba aberta pelo `govbr-mcp` foi fechada e a sessão foi limpa. | Chame `start` para abrir uma nova sessão, se quiser recomeçar. |
 | `untrusted_origin` | A aba saiu das origens permitidas, ficou `blank` após bloqueio ou o próximo controle levaria para fora delas (sem clicar). | Confira a janela aberta manualmente. Chame `resume` só depois de voltar ao Meu INSS; se preferir parar, chame `stop`. |
 | `unrecognized_screen` | Tela desconhecida no portal, conjunto incompleto de opções ou limite de 4 passos atingido. | Confira a janela do Meu INSS; se você avançou manualmente até as opções, chame `resume`. |
@@ -246,9 +247,9 @@ Esta seção registra o enquadramento verificado em fontes públicas oficiais (s
 | `salary_confirmation_required` | Opção com remunerações pedida sem `salary_confirmed: true`. | Explique que inclui valores de salário e só envie `salary_confirmed: true` após concordância expressa do usuário. |
 | `salary_consent_declined` | Usuário respondeu Não no Zenity, fechou o diálogo ou expirou o prazo de 90 s. Nada foi clicado. | Não insista na opção com remunerações, a menos que o usuário peça de novo. Para extrato sem salários, use `vinculos_contribuicoes`. |
 | `salary_consent_unavailable` | Diálogo Zenity indisponível (sem ambiente gráfico, sem Zenity ou falha ao abrir). Nada foi clicado. | Se quiser esse extrato, clique manualmente em “Vínculos, contribuições e remunerações” na janela aberta pelo `govbr-mcp`. Não chame `download`. |
-| `download_observed`, `download_requested_unverified` | Clique executado; com ou sem sinal de download nos 6 s. | Não repita o clique. Peça ao usuário para conferir os downloads do navegador. |
-| `download_already_requested` | Escolha já pedida neste processo, ou outro download já pedido nesta sessão. | Não clique de novo. Peça ao usuário para conferir os downloads; para outra escolha, use uma nova sessão (`stop` e `start`). |
-| `stopped` | Sessão encerrada via `stop`. | Para iniciar outra jornada, chame `start` (só se o usuário pedir um novo extrato). |
+| `download_observed`, `download_requested_unverified` | Clique executado; com ou sem sinal de download nos 6 s. | Não repita o clique. Peça ao usuário para conferir os downloads do navegador e a janela do `govbr-mcp` (o PDF pode ter aberto num visualizador). Deixe a janela aberta até ele ter o PDF. |
+| `download_already_requested` | Um download já pedido nesta sessão, ou escolha já pedida numa sessão anterior deste processo. | Não clique de novo. Peça ao usuário para conferir os downloads e a janela do `govbr-mcp`; deixe-a aberta. Para outra escolha, use uma nova sessão (`stop` e `start`). |
+| `stopped` | Sessão encerrada via `stop`. `download` mostra o download dessa sessão. | Se `download` não for `none`, não repita esse download. Para iniciar outra jornada, chame `start` (só se o usuário pedir um novo extrato). |
 | `invalid_request` | Combinação inválida de `action`, `choice` e `salary_confirmed`. | Corrija os parâmetros. Nada foi feito. |
 
 ### Suítes de teste automatizadas
