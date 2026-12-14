@@ -1,11 +1,13 @@
-use std::io::{BufRead, BufReader, Read, Write};
+use std::fs::{self, DirBuilder, File};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Ipv6Addr, SocketAddr, TcpListener, TcpStream};
-use std::os::unix::fs::PermissionsExt;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -14,6 +16,7 @@ use serde_json::{Value, json};
 const PROTOCOL: &str = "2025-06-18";
 const REPLY_TIMEOUT: Duration = Duration::from_secs(120);
 const STATE_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+const E2E_PORTAL_PORT_ENV: &str = "GOVBR_MCP_E2E_PORTAL_PORT";
 
 const CANARIES: &[&str] = &[
     "CANARY_SECRET_CPF_98765432100",
@@ -979,6 +982,55 @@ struct Wire {
     transcript: Vec<Value>,
 }
 
+fn pin_e2e_binary(source: &Path) -> io::Result<File> {
+    let bytes = fs::read(source)?;
+    let marker = E2E_PORTAL_PORT_ENV.as_bytes();
+    if !bytes.windows(marker.len()).any(|window| window == marker) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} lacks the e2e-portal build marker", source.display()),
+        ));
+    }
+
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("automation-e2e-bin-{}", std::process::id()));
+    DirBuilder::new().mode(0o700).create(&dir)?;
+    let copy = dir.join("govbr-mcp");
+    let pinned = (|| {
+        fs::write(&copy, bytes)?;
+        fs::set_permissions(&copy, fs::Permissions::from_mode(0o500))?;
+        File::open(&copy)
+    })();
+    fs::remove_dir_all(&dir)?;
+    pinned
+}
+
+fn e2e_binary() -> PathBuf {
+    static PINNED: OnceLock<io::Result<File>> = OnceLock::new();
+    let file = PINNED
+        .get_or_init(|| pin_e2e_binary(Path::new(env!("CARGO_BIN_EXE_govbr-mcp"))))
+        .as_ref()
+        .unwrap_or_else(|err| panic!("refusing to spawn govbr-mcp for real Browse: {err}"));
+
+    // On Linux the open descriptor keeps the unlinked copy executable until the test process exits.
+    PathBuf::from(format!(
+        "/proc/{}/fd/{}",
+        std::process::id(),
+        file.as_raw_fd()
+    ))
+}
+
+#[test]
+fn e2e_binary_guard_rejects_missing_marker_and_pins_feature_build() {
+    let err = pin_e2e_binary(Path::new("/dev/null")).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+    let path = e2e_binary();
+    let metadata = fs::metadata(path).unwrap();
+    assert!(metadata.is_file());
+    assert_eq!(metadata.permissions().mode() & 0o777, 0o500);
+}
+
 /// A fake `zenity` on the server's PATH. It never shows a dialog: it records each call and exits with
 /// `exit_code` (0 is Sim, 1 is Não). Tests that reach the salary confirmation use it, never the real one.
 struct FakeZenity {
@@ -1044,10 +1096,10 @@ impl Drop for FakeZenity {
 
 impl Wire {
     fn spawn(portal_port: u16, zenity: Option<&FakeZenity>) -> Self {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_govbr-mcp"));
+        let mut command = Command::new(e2e_binary());
         command
             .arg("--automate-cnis")
-            .env("GOVBR_MCP_E2E_PORTAL_PORT", portal_port.to_string())
+            .env(E2E_PORTAL_PORT_ENV, portal_port.to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
